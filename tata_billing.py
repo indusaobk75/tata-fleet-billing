@@ -99,6 +99,13 @@ def amount_to_words_indian(amt):
 
 
 def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remarks):
+    """
+    Exact Tata Steel Shift & OT Engine:
+    - Sunday / Rest Day: No lunch deduction; full active duration (gross_work - breakdown) is 100% OT.
+    - Weekday (Mon-Sat): Standard duty window is 08:30 AM to 06:30 PM (10.0 hrs span).
+      Any work before 08:30 AM or after 06:30 PM is OT.
+    - Breakdown (bd_hrs): Deducted once without double-penalizing both Shift and OT.
+    """
     raw_rem = str(remarks).strip() if pd.notna(remarks) else ""
     rem_upper = raw_rem.upper()
 
@@ -128,11 +135,16 @@ def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remar
 
     ot_hours = 0.0
     gross_work_hours = 0.0
+    raw_extra_ot = 0.0
 
     clean_start = str(start_t).strip().upper() if pd.notna(start_t) and str(start_t).strip() and str(start_t).lower() != "nan" else ""
     clean_end = str(end_t).strip().upper() if pd.notna(end_t) and str(end_t).strip() and str(end_t).lower() != "nan" else ""
 
-    has_valid_times = bool(clean_start and clean_end and "NO WORK" not in clean_start and "NO WORK" not in clean_end and clean_start != "-" and clean_end != "-")
+    has_valid_times = bool(
+        clean_start and clean_end
+        and "NO WORK" not in clean_start and "NO WORK" not in clean_end
+        and clean_start != "-" and clean_end != "-"
+    )
 
     if has_valid_times:
         try:
@@ -147,26 +159,28 @@ def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remar
 
             t_in = parse_t(clean_start)
             t_out = parse_t(clean_end)
+            if t_out < t_in:
+                t_out += datetime.timedelta(days=1)
 
             gross_work = (t_out - t_in).total_seconds() / 3600.0
-            if gross_work < 0:
-                gross_work += 24.0
             gross_work_hours = gross_work
 
             if is_sunday:
-                net_sunday_work = max(0.0, gross_work_hours - bd_hours_val)
-                ot_hours = round(net_sunday_work, 2)
+                # Sunday is rest day: full duration minus breakdown is OT (zero lunch deduction)
+                ot_hours = round(max(0.0, gross_work_hours - bd_hours_val), 2)
             else:
-                cutoff_t = pd.to_datetime("06:30 PM", format="%I:%M %p")
-                diff = (t_out - cutoff_t).total_seconds() / 3600.0
-                if diff < 0 and "AM" in clean_end:
-                    diff += 24.0
-                ot_hours = round(max(0.0, diff - bd_hours_val), 2)
+                # Normal Shift Window: 08:30 AM to 06:30 PM
+                shift_start_std = pd.to_datetime("08:30 AM", format="%I:%M %p")
+                shift_end_std = pd.to_datetime("06:30 PM", format="%I:%M %p")
+
+                early_ot = max(0.0, (shift_start_std - t_in).total_seconds() / 3600.0)
+                late_ot = max(0.0, (t_out - shift_end_std).total_seconds() / 3600.0)
+                raw_extra_ot = early_ot + late_ot
         except Exception:
-            gross_work_hours = 9.0
-            ot_hours = 0.0
+            gross_work_hours = 10.0
+            raw_extra_ot = 0.0
     elif not is_sunday:
-        gross_work_hours = 9.0
+        gross_work_hours = 10.0
 
     actual_working_hours = round(max(0.0, gross_work_hours - bd_hours_val), 2)
 
@@ -176,16 +190,27 @@ def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remar
     elif rem_upper == "BREAKDOWN":
         disp_shift = "0"
         billable_shift = 0.0
+        ot_hours = 0.0
     elif "NO WORK" in rem_upper or "NO WORK" in clean_start:
         disp_shift = "0"
         billable_shift = 0.0
+        ot_hours = 0.0
     elif bd_hours_val >= 2.0:
-        net_shift_hrs = max(0.0, 9.0 - bd_hours_val)
-        billable_shift = round(net_shift_hrs / 9.0, 2)
-        disp_shift = f"{billable_shift:.2f}" if billable_shift > 0 else "0"
+        # Prevent double-deduction: offset breakdown against extra hours first, then remaining against 9.0h shift
+        if raw_extra_ot >= bd_hours_val:
+            billable_shift = 1.0
+            disp_shift = "1"
+            ot_hours = round(raw_extra_ot - bd_hours_val, 2)
+        else:
+            remaining_bd = bd_hours_val - raw_extra_ot
+            net_shift_hrs = max(0.0, 9.0 - remaining_bd)
+            billable_shift = round(net_shift_hrs / 9.0, 2)
+            disp_shift = f"{billable_shift:.2f}" if billable_shift > 0 else "0"
+            ot_hours = 0.0
     else:
         disp_shift = "1"
         billable_shift = 1.0
+        ot_hours = round(raw_extra_ot, 2)
 
     return disp_shift, ot_hours, run_units, billable_shift, actual_working_hours
 
@@ -299,6 +324,48 @@ def generate_tenure_statement(vehicle_no, start_dt, end_dt, raw_logs_df):
         day_idx += 1
 
     return pd.DataFrame(full_rows)
+
+
+def match_do_line_to_vehicles(row, veh_metrics):
+    """
+    Accurately matches a DO line item to its equipment units without false positives
+    from generic words like 'WITH', 'BREAKER', '10T', 'CAPACITY', or 'EXCAVATOR'.
+    """
+    desc = str(row.get("Description", "")).upper()
+    do_fam = str(row.get("Equipment_Family", "")).upper().strip()
+
+    # 1. Exact Equipment_Family match first
+    exact_matches = [
+        (v_name, m) for v_name, m in veh_metrics.items()
+        if m["family"].upper().strip() == do_fam and do_fam not in ["", "GENERAL"]
+    ]
+    if exact_matches:
+        return exact_matches
+
+    # 2. Substring match on full family name inside description
+    sub_matches = [
+        (v_name, m) for v_name, m in veh_metrics.items()
+        if m["family"].upper().strip() in desc and len(m["family"].strip()) > 3
+    ]
+    if sub_matches:
+        return sub_matches
+
+    # 3. Specific keyword match excluding generic filler words
+    stop_words = {"WITH", "BREAKER", "CAPACITY", "SHIFT", "MONTH", "HOURS", "HOUR", "OVERTIME", "HIRING", "CHARGES", "FOR", "AND", "CLASS"}
+    discriminating_matches = []
+    for v_name, m in veh_metrics.items():
+        fam_words = [
+            re.sub(r"[^A-Z0-9]", "", w)
+            for w in m["family"].upper().split()
+        ]
+        fam_words = [w for w in fam_words if len(w) >= 3 and w not in stop_words]
+        if fam_words and all(w in desc for w in fam_words):
+            discriminating_matches.append((v_name, m))
+
+    if discriminating_matches:
+        return discriminating_matches
+
+    return [(v_name, m) for v_name, m in veh_metrics.items()]
 
 
 def get_live_do_position(df_master, df_ledger, do_no, target_ra_bill_no=None):
@@ -847,8 +914,8 @@ def render_billing_module(current_view, load_fn, save_fn):
                     "SL_NO": day,
                     "Vehicle_No": selected_tpl_key,
                     "DATE": d_str,
-                    "START_TIME": "-" if is_sun else "08:00 AM",
-                    "END_TIME": "-" if is_sun else "06:00 PM",
+                    "START_TIME": "-" if is_sun else "08:30 AM",
+                    "END_TIME": "-" if is_sun else "06:30 PM",
                     "METER_START": "",
                     "METER_END": "",
                     "BREAKDOWN_TIME_HRS": 0.0,
@@ -970,8 +1037,8 @@ def render_billing_module(current_view, load_fn, save_fn):
             if is_already_submitted:
                 st.warning("Notice: Existing entry detected for {}. Loaded in edit/correction mode.".format(d_date_str))
                 rec = existing_record.iloc[0]
-                def_start = format_12hr_time(clean_text_cell(rec.get("START_TIME", "08:00 AM")))
-                def_end = format_12hr_time(clean_text_cell(rec.get("END_TIME", "06:00 PM")))
+                def_start = format_12hr_time(clean_text_cell(rec.get("START_TIME", "08:30 AM")))
+                def_end = format_12hr_time(clean_text_cell(rec.get("END_TIME", "06:30 PM")))
                 try:
                     def_bd = float(rec.get("BREAKDOWN_TIME_HRS", 0.0) or 0.0)
                 except Exception:
@@ -988,8 +1055,8 @@ def render_billing_module(current_view, load_fn, save_fn):
                 def_rem = clean_text_cell(rec.get("REMARKS", ""))
             else:
                 st.info("Ready for duty log entry | Date: {}".format(d_date_str))
-                def_start = "08:00 AM"
-                def_end = "06:00 PM"
+                def_start = "08:30 AM"
+                def_end = "06:30 PM"
                 def_bd = 0.0
                 def_mstart = 0.0
                 def_mend = 0.0
@@ -998,8 +1065,8 @@ def render_billing_module(current_view, load_fn, save_fn):
 
             with st.form("duty_form"):
                 c1, c2, c3 = st.columns(3)
-                s_time = c1.text_input("Shift Start Time (e.g., 08:00 AM)", def_start if def_start != "-" else "08:00 AM")
-                e_time = c2.text_input("Shift End Time (e.g., 06:00 PM)", def_end if def_end != "-" else "06:00 PM")
+                s_time = c1.text_input("Shift Start Time (e.g., 08:30 AM)", def_start if def_start != "-" else "08:30 AM")
+                e_time = c2.text_input("Shift End Time (e.g., 06:30 PM)", def_end if def_end != "-" else "06:30 PM")
                 bd_hrs = c3.number_input("Breakdown Duration (Hours)", value=float(def_bd), step=0.5)
 
                 c4, c5, c6 = st.columns(3)
@@ -1272,10 +1339,31 @@ def render_billing_module(current_view, load_fn, save_fn):
                     ]
                     fresh_logs = fresh_logs.drop(columns=["_dt_filter"])
 
-                    valid_rows = edited_stmt[(edited_stmt["START_TIME"].astype(str).str.strip() != "") | (edited_stmt["REMARKS"].astype(str).str.strip() != "")]
-                    merged_adjustments = pd.concat([fresh_logs, valid_rows], ignore_index=True)
+                    recomputed_rows = []
+                    for _, er in edited_stmt.iterrows():
+                        r_s = clean_text_cell(er.get("START_TIME", ""))
+                        r_e = clean_text_cell(er.get("END_TIME", ""))
+                        r_rem = clean_text_cell(er.get("REMARKS", ""))
+                        if r_s != "-" or r_rem != "-":
+                            d_s_new, ot_new, r_u_new, _, act_h_new = compute_shift_and_ot(
+                                er.get("DATE", ""),
+                                r_s,
+                                r_e,
+                                er.get("METER_START", 0),
+                                er.get("METER_END", 0),
+                                er.get("BREAKDOWN_TIME_HRS", 0),
+                                r_rem,
+                            )
+                            row_copy = er.to_dict()
+                            row_copy["NO_OF_SHIFTS"] = d_s_new
+                            row_copy["OVERTIME_HRS"] = f"{ot_new:.2f}" if ot_new > 0 else "0"
+                            row_copy["TOTAL_RUNNING_KM"] = f"{r_u_new:.2f}"
+                            row_copy["ACTUAL_WORK_HRS"] = f"{act_h_new:.2f}"
+                            recomputed_rows.append(row_copy)
+
+                    merged_adjustments = pd.concat([fresh_logs, pd.DataFrame(recomputed_rows)], ignore_index=True)
                     if save_fn("fleet_daily_logsheets", merged_adjustments[required_log_cols]):
-                        st.success(f"Verified adjustments preserved and synchronized for {chosen_view_veh}.")
+                        st.success(f"Verified adjustments recalculated and synchronized for {chosen_view_veh}.")
                         st.rerun()
 
                 csv_buf = edited_stmt.to_csv(index=False).encode('utf-8')
@@ -1295,18 +1383,9 @@ def render_billing_module(current_view, load_fn, save_fn):
                 unit = str(row.get("Unit", "")).strip().upper()
                 rate = float(row.get("Rate", 0.0) or 0.0)
                 desc = str(row.get("Description", "")).upper()
-                do_fam = str(row.get("Equipment_Family", "")).upper()
                 balance_boq = float(row.get("Balance_BOQ_Qty", 0.0) or 0.0)
 
-                matching_v_entries = [
-                    (v_name, m) for v_name, m in veh_metrics.items()
-                    if (m["family"].upper() in desc)
-                    or (m["family"].upper() in do_fam)
-                    or (any(word in desc for word in m["family"].upper().split() if len(word) > 2))
-                ]
-
-                if not matching_v_entries:
-                    matching_v_entries = [(v_name, m) for v_name, m in veh_metrics.items()]
+                matching_v_entries = match_do_line_to_vehicles(row, veh_metrics)
 
                 matching_metrics = [m for _, m in matching_v_entries]
                 line_shifts_qty = sum(m["month_qty"] for m in matching_metrics)
@@ -1553,17 +1632,10 @@ def render_billing_module(current_view, load_fn, save_fn):
 
             b_stmts = {}
             b_meta = {}
-            calculated_v_ot = 0.0
 
             for v in assigned_v:
                 v_stmt = generate_tenure_statement(v, start_dt_calc, end_dt_calc, df_logs)
                 b_stmts[v] = v_stmt
-
-                for _, r in v_stmt.iterrows():
-                    try:
-                        calculated_v_ot += float(r.get("OVERTIME_HRS", 0) or 0)
-                    except Exception:
-                        pass
 
                 v_row_m = df_vehs[df_vehs["Vehicle_No"] == v]
                 f_tp = "KM_BASED"
@@ -1614,10 +1686,6 @@ def render_billing_module(current_view, load_fn, save_fn):
                     real_boq_q = float(m_r.get("BOQ_Qty", 0.0) or 0.0)
                     prev_q = float(m_r.get("Prev_Qty", 0.0) or 0.0)
                     prev_a = float(m_r.get("Prev_Amt", 0.0) or 0.0)
-
-                    if "HOUR" in real_unit.upper() and calculated_v_ot > 0:
-                        this_q = round(calculated_v_ot, 2)
-                        this_a = round(this_q * real_rate, 2)
                 else:
                     real_desc = f"Contract Scope Item (Line {srl})"
                     real_unit = "Qty"
