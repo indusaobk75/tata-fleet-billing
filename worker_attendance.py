@@ -192,7 +192,7 @@ def auto_map_excel_columns(df):
             target = "Full_Name"
         elif c_norm in ["fatherhusbandname", "fathername", "husbandname", "fathersname", "fathershusbandname", "so", "wo"]:
             target = "Father_Husband_Name"
-        elif c_norm in ["govtidref", "govtid", "govtidentity", "govtidentitynumber", "idnumber", "idno", "uid", "aadhar", "aadhaar", "aadharno", "aadhaarno"]:
+        elif c_norm in ["govtidref", "govtid", "govtidentity", "govtidentitynumber", "idnumber", "idno", "uid"]:
             target = "Govt_ID_Ref"
         elif c_norm in ["division", "department", "dept", "site"]:
             target = "Division"
@@ -619,7 +619,7 @@ def build_bulk_employee_template_excel(default_div="Fleet Operations"):
             "Worker_ID": "",
             "Full_Name": "RAMESH KUMAR MAHTO",
             "Father_Husband_Name": "BIRBAL MAHTO",
-            "Govt_ID_Ref": "234567891234",
+            "Govt_ID_Ref": "111122223333",
             "Division": "Fleet Operations",
             "Designation": "Excavator Operator (Heavy)",
             "Wage_Type": "DAILY_WAGE",
@@ -636,7 +636,7 @@ def build_bulk_employee_template_excel(default_div="Fleet Operations"):
             "Worker_ID": "",
             "Full_Name": "SONI DEVI",
             "Father_Husband_Name": "UGAN MAHTO",
-            "Govt_ID_Ref": "345678912345",
+            "Govt_ID_Ref": "444455556666",
             "Division": "Civil Construction",
             "Designation": "Civil Construction Helper",
             "Wage_Type": "DAILY_WAGE",
@@ -658,7 +658,6 @@ def build_bulk_employee_template_excel(default_div="Fleet Operations"):
 
 
 def build_monthly_muster_template_excel(active_workers_df, year_val, month_val, default_punch_type="Punch"):
-    """Generates a pre-filled monthly attendance Excel sheet (01..31) for all active employees."""
     days_cnt = calendar.monthrange(year_val, month_val)[1]
     rows = []
     for _, w in active_workers_df.iterrows():
@@ -897,7 +896,9 @@ def parse_and_validate_bulk_roster_df(b_df, existing_w_df, rate_lookup, is_div_r
             })
 
     return update_items, new_rows, unchanged_count, error_rows
-    # ----------------- EXACT TATA STEEL FORM XVI & FORM XVII PARSERS -----------------
+
+
+# ----------------- EXACT TATA STEEL FORM XVI & FORM XVII PARSERS -----------------
 def parse_tata_form_xvi_file(uploaded_file, target_ym):
     y_i = int(target_ym.split("-")[0])
     m_i = int(target_ym.split("-")[1])
@@ -1683,7 +1684,7 @@ def filter_workers_by_allowed_division(df, allowed_division):
     return df[df["Division"].astype(str).str.strip().str.lower().isin(allowed_lower)].copy()
 
 
-# ----------------- MAIN RENDER ENTRYPOINT FOR ATTENDANCE MODULE -----------------
+# ----------------- MAIN RENDER ENTRYPOINT FOR ATTENDANCE MODULE (ALL 8 VIEWS) -----------------
 def render_attendance_module(
     current_view, load_fn, save_fn, current_user, user_display_name, current_role,
     letterhead_fn, logo_fn, allowed_division="All Divisions",
@@ -1725,7 +1726,7 @@ def render_attendance_module(
                     with c_np1:
                         w_name = st.text_input("Full Official Name", key="enrol_name").strip()
                         w_father = st.text_input("Father's / Husband's Name", placeholder="Distinguishes duplicate names in Form XVI/XVII", key="enrol_father").strip()
-                        w_ref = st.text_input("12-Digit Govt Identity Number (Unique)", placeholder="e.g. 234567891234", key="enrol_ref").strip()
+                        w_ref = st.text_input("12-Digit Govt Identity Number (Unique)", placeholder="e.g. 111122223333", key="enrol_ref").strip()
                     with c_np2:
                         w_photo_file = st.file_uploader("Passport Photo (Optional)", type=["jpg", "jpeg", "png"], key="enrol_photo")
                         if w_photo_file:
@@ -2118,8 +2119,8 @@ def render_attendance_module(
                 with p_c1:
                     f_disp = f" • S/o W/o: **{emp_father}**" if emp_father else ""
                     st.markdown(f"### {emp_name} (`{target_wid}`)")
-                    st.markdown(f"**Department:** {emp_div}{f_disp} &nbsp;|&nbsp; **Role:** {emp_role}")
-                    st.markdown(f"**Category:** `{emp_skill}` ({emp_wage_type}) &nbsp;|&nbsp; **Rate:** **₹{emp_rate:,.0f}** &nbsp;|&nbsp; **Off:** `{emp_wo}` &nbsp;|&nbsp; **Status:** `{emp_status}`")
+                    st.markdown(f"**Department:** {emp_div}{f_disp}  |  **Role:** {emp_role}")
+                    st.markdown(f"**Category:** `{emp_skill}` ({emp_wage_type})  |  **Rate:** **₹{emp_rate:,.0f}**  |  **Off:** `{emp_wo}`  |  **Status:** `{emp_status}`")
 
                 with p_c2:
                     st.markdown("###### 🏦 Bank Account Mapping")
@@ -2448,3 +2449,457 @@ def render_attendance_module(
                     mime=roster_mime,
                     type="secondary"
                 )
+
+    # 4. DAILY MUSTER ROLL (FIELD ATTENDANCE)
+    elif current_view == "Daily Muster Roll (Field Attendance)":
+        st.markdown("#### Daily Muster Roll (Field Attendance)")
+        w_full = load_fn("worker_master")
+        w_active = filter_workers_by_allowed_division(w_full, allowed_division if is_div_restricted else "All Divisions")
+        if w_active is not None and not w_active.empty and "Status" in w_active.columns:
+            w_active = w_active[w_active["Status"].astype(str).str.upper() == "ACTIVE"].copy()
+
+        if w_active is None or w_active.empty:
+            st.warning("No ACTIVE employees found for your assigned division(s).")
+            return
+
+        c1, c2, c3 = st.columns([1.1, 1.3, 1.2])
+        att_date = c1.date_input("Attendance Date", value=datetime.date.today(), key="dmr_date")
+        date_str = att_date.strftime("%Y-%m-%d")
+        day_name = att_date.strftime("%A")
+
+        avail_divs = allowed_div_list if is_div_restricted else get_available_divisions(w_active)
+        div_opts = avail_divs if (is_div_restricted and len(avail_divs) == 1) else (["All Divisions"] + avail_divs)
+        sel_div = c2.selectbox("Department / Division", div_opts, disabled=(is_div_restricted and len(avail_divs) == 1), key="dmr_div")
+        default_duty = c3.selectbox("Default Duty Mode", ["Punch", "Non-Punch"], key="dmr_duty")
+
+        w_sub = w_active if sel_div == "All Divisions" else w_active[w_active["Division"].astype(str).str.strip() == sel_div].copy()
+        if w_sub.empty:
+            st.info(f"No active employees in {sel_div}.")
+            return
+
+        muster_df = load_fn("muster_roll")
+        day_records = muster_df[muster_df["Date"].astype(str) == date_str] if (muster_df is not None and not muster_df.empty and "Date" in muster_df.columns) else pd.DataFrame()
+        day_map = {clean_excel_cell(r.get("Worker_ID", "")): r for _, r in day_records.iterrows()}
+
+        rows_for_editor = []
+        for _, w in w_sub.iterrows():
+            wid = clean_excel_cell(w.get("Worker_ID", ""))
+            wo_day = normalize_week_off(w.get("Week_Off_Day", "Sunday"))
+            if wid in day_map:
+                er = day_map[wid]
+                att_v = clean_excel_cell(er.get("Attendance", "P")) or "P"
+                duty_v = normalize_duty_type(er.get("Duty_Location", default_duty))
+                ot_v = float(pd.to_numeric(er.get("OT_Hours", 0.0), errors="coerce") or 0.0)
+                rem_v = clean_excel_cell(er.get("Remarks", ""))
+            else:
+                att_v = "WO" if wo_day == day_name else "P"
+                duty_v = default_duty
+                ot_v = 0.0
+                rem_v = ""
+
+            rows_for_editor.append({
+                "Worker_ID": wid,
+                "Full_Name": clean_excel_cell(w.get("Full_Name", "")),
+                "Division": clean_excel_cell(w.get("Division", "")),
+                "Designation": clean_excel_cell(w.get("Designation", "")),
+                "Attendance": att_v,
+                "Duty_Location": duty_v,
+                "OT_Hours": ot_v,
+                "Remarks": rem_v
+            })
+
+        ed_df = pd.DataFrame(rows_for_editor)
+        st.caption(f"Marking Attendance for **{date_str} ({day_name})** • Employees Listed: **{len(ed_df)}**")
+
+        edited_dmr = st.data_editor(
+            ed_df,
+            use_container_width=True,
+            hide_index=True,
+            disabled=["Worker_ID", "Full_Name", "Division", "Designation"],
+            column_config={
+                "Attendance": st.column_config.SelectboxColumn("Status", options=["P", "HD", "L", "A", "WO"], required=True),
+                "Duty_Location": st.column_config.SelectboxColumn("Duty Type", options=["Punch", "Non-Punch"], required=True),
+                "OT_Hours": st.column_config.NumberColumn("OT Hrs", min_value=0.0, max_value=16.0, step=0.5),
+                "Remarks": st.column_config.TextColumn("Remarks")
+            },
+            key=f"dmr_editor_{date_str}_{sel_div}"
+        )
+
+        if st.button(f"💾 Save Field Attendance ({date_str})", type="primary", use_container_width=True):
+            target_wids = set(edited_dmr["Worker_ID"].astype(str).tolist())
+            if muster_df is not None and not muster_df.empty:
+                keep_mask = ~((muster_df["Date"].astype(str) == date_str) & (muster_df["Worker_ID"].astype(str).isin(target_wids)))
+                clean_muster = muster_df[keep_mask].copy()
+            else:
+                clean_muster = pd.DataFrame(columns=MUSTER_ROLL_COLS)
+
+            new_rows = []
+            for _, r in edited_dmr.iterrows():
+                new_rows.append({
+                    "Date": date_str,
+                    "Worker_ID": str(r["Worker_ID"]),
+                    "Worker_Name": str(r["Full_Name"]),
+                    "Division": str(r["Division"]),
+                    "Attendance": str(r["Attendance"]),
+                    "OT_Hours": float(r["OT_Hours"] or 0.0),
+                    "Duty_Location": str(r["Duty_Location"]),
+                    "Advance_Amount": 0.0,
+                    "Payment_Mode": "",
+                    "Supervisor": current_user,
+                    "Remarks": str(r["Remarks"] or "")
+                })
+
+            final_muster = pd.concat([clean_muster, pd.DataFrame(new_rows)], ignore_index=True)
+            if save_fn("muster_roll", final_muster[MUSTER_ROLL_COLS]):
+                log_attendance_activity(load_fn, save_fn, "MUSTER_SAVE", f"{user_display_name} ({current_user})", "DAILY_MUSTER", f"Saved {len(new_rows)} records for {date_str}")
+                st.success(f"Attendance saved for **{len(new_rows)} workers** on {date_str}!")
+                st.rerun()
+
+    # 5. MONTHLY ATTENDANCE MATRIX & FORM XVI PUNCH SYNC
+    elif current_view == "Monthly Attendance Matrix":
+        st.markdown("#### Monthly Attendance Matrix & Tata Form XVI Punch Import")
+        w_full = load_fn("worker_master")
+        w_df = filter_workers_by_allowed_division(w_full, allowed_division if is_div_restricted else "All Divisions")
+        muster_df = load_fn("muster_roll")
+
+        c1, c2, c3 = st.columns(3)
+        today = datetime.date.today()
+        sel_y = c1.selectbox("Year", [today.year - 1, today.year, today.year + 1], index=1, key="mat_y")
+        sel_m = c2.selectbox("Month", list(range(1, 13)), index=today.month - 1, format_func=lambda m: calendar.month_name[m], key="mat_m")
+        avail_divs = allowed_div_list if is_div_restricted else get_available_divisions(w_df)
+        div_opts = avail_divs if (is_div_restricted and len(avail_divs) == 1) else (["All"] + avail_divs)
+        sel_d = c3.selectbox("Department", div_opts, disabled=(is_div_restricted and len(avail_divs) == 1), key="mat_d")
+
+        if w_df is None or w_df.empty:
+            st.info("No employees found.")
+            return
+
+        if sel_d != "All":
+            w_df = w_df[w_df["Division"].astype(str).str.strip() == sel_d].copy()
+
+        ym = f"{sel_y}-{sel_m:02d}"
+        days_cnt = calendar.monthrange(sel_y, sel_m)[1]
+
+        with st.expander("📥 Import Tata Steel Form XVI (Biometric Punch Roll PDF / Excel)", expanded=False):
+            f16_up = st.file_uploader("Upload Form XVI PDF / XLSX / CSV", type=["pdf", "xlsx", "csv"], key=f"f16_up_{ym}")
+            if f16_up:
+                parsed_f16 = parse_tata_form_xvi_file(f16_up, ym)
+                if parsed_f16.empty:
+                    st.warning("Could not extract punch records from the uploaded file.")
+                else:
+                    st.dataframe(parsed_f16, use_container_width=True, hide_index=True)
+                    if st.button("🚀 Sync Form XVI Punch Dates into Muster Roll", type="primary"):
+                        name_to_emp = {normalize_name_key(r["Full_Name"]): r for _, r in w_full.iterrows()}
+                        m_base = muster_df.copy() if (muster_df is not None and not muster_df.empty) else pd.DataFrame(columns=MUSTER_ROLL_COLS)
+                        synced_cnt = 0
+                        new_punch_rows = []
+                        dates_to_replace = set()
+
+                        for _, pr in parsed_f16.iterrows():
+                            emp_r = name_to_emp.get(normalize_name_key(pr["Worker_Name"]))
+                            if emp_r is None:
+                                continue
+                            wid = clean_excel_cell(emp_r["Worker_ID"])
+                            p_dates = [d.strip() for d in str(pr["Punch_Dates_List"]).split(",") if d.strip()]
+                            for pd_str in p_dates:
+                                dates_to_replace.add((wid, pd_str))
+                                new_punch_rows.append({
+                                    "Date": pd_str, "Worker_ID": wid, "Worker_Name": clean_excel_cell(emp_r["Full_Name"]),
+                                    "Division": clean_excel_cell(emp_r["Division"]), "Attendance": "P", "OT_Hours": 0.0,
+                                    "Duty_Location": "Punch", "Advance_Amount": 0.0, "Payment_Mode": "",
+                                    "Supervisor": current_user, "Remarks": "Form XVI Sync"
+                                })
+                            synced_cnt += 1
+
+                        if new_punch_rows:
+                            if not m_base.empty:
+                                m_base = m_base[~m_base.apply(lambda r: (clean_excel_cell(r["Worker_ID"]), clean_excel_cell(r["Date"])) in dates_to_replace, axis=1)]
+                            m_final = pd.concat([m_base, pd.DataFrame(new_punch_rows)], ignore_index=True)
+                            if save_fn("muster_roll", m_final[MUSTER_ROLL_COLS]):
+                                st.success(f"Synced Form XVI Punch attendance for **{synced_cnt} matched workers**!")
+                                st.rerun()
+
+        m_sub = muster_df[muster_df["Date"].astype(str).str.startswith(ym)] if (muster_df is not None and not muster_df.empty and "Date" in muster_df.columns) else pd.DataFrame()
+        att_map = {(clean_excel_cell(r["Worker_ID"]), clean_excel_cell(r["Date"])): clean_excel_cell(r["Attendance"]) for _, r in m_sub.iterrows()} if not m_sub.empty else {}
+
+        mat_rows = []
+        for _, w in w_df.iterrows():
+            wid = clean_excel_cell(w["Worker_ID"])
+            row = {"Worker_ID": wid, "Full_Name": clean_excel_cell(w["Full_Name"]), "Division": clean_excel_cell(w["Division"])}
+            p_tot, hd_tot, l_tot, a_tot = 0, 0, 0, 0
+            for d in range(1, days_cnt + 1):
+                dk = f"{ym}-{d:02d}"
+                mk = att_map.get((wid, dk), "-")
+                row[f"{d:02d}"] = mk
+                if mk == "P":
+                    p_tot += 1
+                elif mk == "HD":
+                    hd_tot += 1
+                elif mk == "L":
+                    l_tot += 1
+                elif mk == "A":
+                    a_tot += 1
+            row["Paid_Days"] = p_tot + (0.5 * hd_tot) + l_tot
+            row["Absent"] = a_tot
+            mat_rows.append(row)
+
+        mat_df = pd.DataFrame(mat_rows)
+        st.dataframe(mat_df, use_container_width=True, hide_index=True)
+
+        tpl_b, tpl_ext = build_monthly_muster_template_excel(w_df, sel_y, sel_m)
+        st.download_button(
+            label=f"📥 Export Monthly Muster Sheet ({ym}.{tpl_ext})",
+            data=tpl_b,
+            file_name=f"Muster_Matrix_{ym}.{tpl_ext}",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if tpl_ext == "xlsx" else "text/csv",
+            type="secondary"
+        )
+
+    # 6. PPE & SAFETY GEAR ISSUE
+    elif current_view == "🦺 PPE & Safety Gear Issue":
+        st.markdown("#### PPE & Safety Gear Issue Register (Validity & Recovery Tracking)")
+        w_df = filter_workers_by_allowed_division(load_fn("worker_master"), allowed_division if is_div_restricted else "All Divisions")
+        ppe_pol_df = get_active_ppe_policies_df(load_fn)
+        ppe_log_df = load_fn("ppe_issue_log")
+
+        if w_df is None or w_df.empty:
+            st.info("No employees found.")
+            return
+
+        with st.container(border=True):
+            st.markdown("###### Issue Safety Gear / Tools")
+            emp_opts = {f"{r['Worker_ID']} — {r['Full_Name']} ({r['Division']})": r for _, r in w_df.iterrows()}
+            c1, c2, c3, c4 = st.columns([1.6, 1.2, 0.7, 1.1])
+            sel_emp_k = c1.selectbox("Select Employee", list(emp_opts.keys()), key="ppe_emp")
+            sel_ppe = c2.selectbox("PPE / Tool Item", ppe_pol_df["PPE_Item"].tolist(), key="ppe_item")
+            qty = c3.number_input("Qty", min_value=1, value=1, step=1, key="ppe_qty")
+            issue_mode = c4.selectbox("Issue Type", ["Free Issue (Valid Period)", "Chargeable (Salary Deduction)"], key="ppe_mode")
+
+            pol_r = ppe_pol_df[ppe_pol_df["PPE_Item"] == sel_ppe].iloc[0]
+            val_days = int(pol_r["Validity_Days"])
+            rec_amt = float(pol_r["Recovery_Cost"]) * qty if "Chargeable" in issue_mode else 0.0
+            iss_dt = datetime.date.today()
+            next_elig = iss_dt + datetime.timedelta(days=val_days)
+
+            c5, c6, c7 = st.columns([1.0, 1.0, 1.6])
+            old_ret = c5.checkbox("Old Item Returned", value=True, key="ppe_old")
+            c6.info(f"Validity: **{val_days}d** • Recovery: **₹{rec_amt:,.0f}**")
+            rem = c7.text_input("Remarks", key="ppe_rem").strip()
+
+            if st.button("💾 Save PPE Issue & Auto-Link Recovery", type="primary"):
+                emp_r = emp_opts[sel_emp_k]
+                iss_id = f"PPE-{int(datetime.datetime.now().timestamp())}"
+                new_ppe = pd.DataFrame([{
+                    "Issue_ID": iss_id,
+                    "Issue_Date": iss_dt.strftime("%Y-%m-%d"),
+                    "Worker_ID": clean_excel_cell(emp_r["Worker_ID"]),
+                    "Worker_Name": clean_excel_cell(emp_r["Full_Name"]),
+                    "Division": clean_excel_cell(emp_r["Division"]),
+                    "PPE_Item": sel_ppe,
+                    "Quantity": qty,
+                    "Issue_Mode": mode if "mode" in locals() else issue_mode,
+                    "Recovery_Amount": rec_amt,
+                    "Validity_Days": val_days,
+                    "Next_Eligible_Date": next_elig.strftime("%Y-%m-%d"),
+                    "Old_Item_Returned": "Yes" if old_ret else "No",
+                    "Issued_By": current_user,
+                    "Remarks": rem
+                }])
+                upd_ppe = pd.concat([ppe_log_df, new_ppe], ignore_index=True)
+                if save_fn("ppe_issue_log", upd_ppe[PPE_ISSUE_COLS]):
+                    if rec_amt > 0:
+                        adv_df = load_fn("worker_advances")
+                        new_adv = pd.DataFrame([{
+                            "Txn_ID": f"ADV-{iss_id}",
+                            "Date": iss_dt.strftime("%Y-%m-%d"),
+                            "Worker_ID": clean_excel_cell(emp_r["Worker_ID"]),
+                            "Worker_Name": clean_excel_cell(emp_r["Full_Name"]),
+                            "Division": clean_excel_cell(emp_r["Division"]),
+                            "Amount": rec_amt,
+                            "Payment_Mode": "PPE/Tools Recovery",
+                            "Supervisor": current_user,
+                            "Remarks": f"{sel_ppe} x{qty}"
+                        }])
+                        save_fn("worker_advances", pd.concat([adv_df, new_adv], ignore_index=True)[ADVANCE_LOG_COLS])
+                    st.success(f"Recorded {sel_ppe} for {emp_r['Full_Name']}!")
+                    st.rerun()
+
+        if ppe_log_df is not None and not ppe_log_df.empty:
+            st.markdown("###### Issued PPE & Tool Ledger")
+            disp_ppe = filter_workers_by_allowed_division(ppe_log_df, allowed_division if is_div_restricted else "All Divisions")
+            st.dataframe(disp_ppe.iloc[::-1], use_container_width=True, hide_index=True)
+
+    # 7. ADVANCE & EXPENSE REGISTER
+    elif current_view == "Advance & Expense Register":
+        st.markdown("#### Advance & Expense Register (Auto Carry-Forward Enabled)")
+        w_df = filter_workers_by_allowed_division(load_fn("worker_master"), allowed_division if is_div_restricted else "All Divisions")
+        adv_df = load_fn("worker_advances")
+
+        if w_df is None or w_df.empty:
+            st.info("No employees found.")
+            return
+
+        with st.container(border=True):
+            emp_opts = {f"{r['Worker_ID']} — {r['Full_Name']} ({r['Division']})": r for _, r in w_df.iterrows()}
+            c1, c2, c3, c4 = st.columns([1.6, 1.0, 1.0, 1.2])
+            sel_emp_k = c1.selectbox("Employee", list(emp_opts.keys()), key="adv_emp")
+            adv_dt = c2.date_input("Date", value=datetime.date.today(), key="adv_dt")
+            amt = c3.number_input("Amount (₹)", min_value=10.0, value=500.0, step=50.0, key="adv_amt")
+            pmode = c4.selectbox("Category / Mode", ["Cash", "UPI / Bank Transfer", "Fuel Recovery", "PPE/Tools Recovery", "Theft/Loss Recovery"], key="adv_mode")
+            rem = st.text_input("Remarks / Voucher Ref", key="adv_rem").strip()
+
+            if st.button("💾 Record Advance / Recovery", type="primary"):
+                er = emp_opts[sel_emp_k]
+                txn_id = f"ADV-{int(datetime.datetime.now().timestamp())}"
+                new_adv = pd.DataFrame([{
+                    "Txn_ID": txn_id,
+                    "Date": adv_dt.strftime("%Y-%m-%d"),
+                    "Worker_ID": clean_excel_cell(er["Worker_ID"]),
+                    "Worker_Name": clean_excel_cell(er["Full_Name"]),
+                    "Division": clean_excel_cell(er["Division"]),
+                    "Amount": float(amt),
+                    "Payment_Mode": pmode,
+                    "Supervisor": current_user,
+                    "Remarks": rem
+                }])
+                upd_adv = pd.concat([adv_df, new_adv], ignore_index=True)
+                if save_fn("worker_advances", upd_adv[ADVANCE_LOG_COLS]):
+                    st.success(f"Recorded ₹{amt:,.0f} for {er['Full_Name']}!")
+                    st.rerun()
+
+        if adv_df is not None and not adv_df.empty:
+            st.markdown("###### Advance & Recovery Ledger")
+            disp_adv = filter_workers_by_allowed_division(adv_df, allowed_division if is_div_restricted else "All Divisions")
+            st.dataframe(disp_adv.iloc[::-1], use_container_width=True, hide_index=True)
+
+    # 8. MONTHLY WAGES & PAYOUT SUMMARY (FULL PAYROLL, FORM XVII SYNC, 3-UP SLIPS & BANK LETTER)
+    elif current_view == "Monthly Wages & Payout Summary":
+        st.markdown("#### Monthly Wages, Form XVII Reconciliation, 3-Up Salary Slips & Bank Letters")
+        w_full = load_fn("worker_master")
+        w_df = filter_workers_by_allowed_division(w_full, allowed_division if is_div_restricted else "All Divisions")
+        muster_df = load_fn("muster_roll")
+        adv_df = load_fn("worker_advances")
+        tata_df = load_fn("tata_form_xvii")
+        stat_cfg = get_active_statutory_config(load_fn)
+
+        if w_df is None or w_df.empty:
+            st.info("No employees found.")
+            return
+
+        c1, c2, c3 = st.columns(3)
+        today = datetime.date.today()
+        sel_y = c1.selectbox("Year", [today.year - 1, today.year, today.year + 1], index=1, key="wages_y")
+        sel_m = c2.selectbox("Month", list(range(1, 13)), index=today.month - 1, format_func=lambda m: calendar.month_name[m], key="wages_m")
+        avail_divs = allowed_div_list if is_div_restricted else get_available_divisions(w_df)
+        div_opts = avail_divs if (is_div_restricted and len(avail_divs) == 1) else (["All"] + avail_divs)
+        sel_d = c3.selectbox("Department", div_opts, disabled=(is_div_restricted and len(avail_divs) == 1), key="wages_d")
+
+        if sel_d != "All":
+            w_df = w_df[w_df["Division"].astype(str).str.strip() == sel_d].copy()
+
+        ym = f"{sel_y}-{sel_m:02d}"
+        period_lbl = f"{calendar.month_name[sel_m][:3].upper()}-{sel_y}"
+
+        with st.expander("📥 Upload Tata Steel Form XVII (Approved Wage Register PDF)", expanded=False):
+            f17_up = st.file_uploader("Upload Form XVII PDF", type=["pdf"], key=f"f17_up_{ym}")
+            if f17_up:
+                parsed_f17 = parse_tata_form_xvii_pdf(f17_up)
+                if parsed_f17.empty:
+                    st.warning("Could not parse wage rows from the Form XVII PDF.")
+                else:
+                    st.dataframe(parsed_f17, use_container_width=True, hide_index=True)
+                    if st.button("💾 Save Form XVII Approved Payouts", type="primary"):
+                        name_to_wid = {normalize_name_key(r["Full_Name"]): clean_excel_cell(r["Worker_ID"]) for _, r in w_full.iterrows()}
+                        t_base = tata_df.copy() if (tata_df is not None and not tata_df.empty) else pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
+                        if not t_base.empty:
+                            t_base = t_base[t_base["Wages_Period"].astype(str) != ym]
+                        new_t_rows = []
+                        for _, tr in parsed_f17.iterrows():
+                            new_t_rows.append({
+                                "Wages_Period": ym,
+                                "Worker_ID": name_to_wid.get(normalize_name_key(tr["Worker_Name"]), ""),
+                                "Worker_Name": tr["Worker_Name"],
+                                "Register_Sl_No": tr["Register_Sl_No"],
+                                "Approved_Days": float(tr["Approved_Days"]),
+                                "Net_Amount_Paid": float(tr["Net_Amount_Paid"]),
+                                "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+                            })
+                        t_final = pd.concat([t_base, pd.DataFrame(new_t_rows)], ignore_index=True)
+                        if save_fn("tata_form_xvii", t_final[TATA_COMPLIANCE_COLS]):
+                            st.success(f"Saved {len(new_t_rows)} Form XVII records for {period_lbl}!")
+                            st.rerun()
+
+        payroll_map = compute_monthly_payroll_and_advances(w_df, muster_df, adv_df, tata_df, sel_y, sel_m, stat_cfg)
+        pay_list = list(payroll_map.values())
+        if not pay_list:
+            st.info("No payroll records computed for this period.")
+            return
+
+        pay_df = pd.DataFrame(pay_list)
+        active_pay_df = pay_df[(pay_df["Gross_Wages"] > 0) | (pay_df["Total_Advance_Due"] > 0) | (pay_df["Form_XVII_Net"] > 0)].copy()
+        if active_pay_df.empty:
+            active_pay_df = pay_df.copy()
+
+        k1, k2, k3, k4, k5 = st.columns(5)
+        k1.metric("Gross Wages", f"₹{active_pay_df['Gross_Wages'].sum():,.0f}")
+        k2.metric("PF + ESIC", f"₹{(active_pay_df['PF_Deduction'].sum() + active_pay_df['ESIC_Deduction'].sum()):,.0f}")
+        k3.metric("Form XVII Paid", f"₹{active_pay_df['Form_XVII_Net'].sum():,.0f}")
+        k4.metric("Adv. Deducted", f"₹{active_pay_df['Advance_Deducted'].sum():,.0f}")
+        k5.metric("Balance Net Payable", f"₹{active_pay_df['Non_Punch_Net_Pay'].sum():,.0f}")
+
+        disp_cols = [
+            "Worker_ID", "Worker_Name", "Division", "Punch_Days", "Non_Punch_Days", "OT_Hours",
+            "Gross_Wages", "PF_Deduction", "ESIC_Deduction", "Form_XVII_Net",
+            "Opening_Advance", "Month_New_Advance", "Advance_Deducted", "Closing_Carry_Forward",
+            "Non_Punch_Net_Pay", "Net_Payable"
+        ]
+        st.dataframe(active_pay_df[[c for c in disp_cols if c in active_pay_df.columns]], use_container_width=True, hide_index=True)
+
+        if FPDF_AVAILABLE:
+            col_pdf1, col_pdf2 = st.columns(2, gap="medium")
+            with col_pdf1:
+                with st.container(border=True):
+                    st.markdown("###### 🧾 3-Up Compact Salary Slips (A4 PDF)")
+                    slip_eligible = active_pay_df[active_pay_df["Gross_Wages"] > 0].to_dict(orient="records")
+                    if slip_eligible:
+                        slips_pdf = generate_compact_salary_slips_pdf(slip_eligible, period_lbl, logo_fn, stat_cfg)
+                        st.download_button(
+                            label=f"📥 Download Salary Slips PDF ({len(slip_eligible)} Employees)",
+                            data=slips_pdf,
+                            file_name=f"Salary_Slips_{ym}.pdf",
+                            mime="application/pdf",
+                            type="primary",
+                            use_container_width=True
+                        )
+                    else:
+                        st.caption("No employees with gross wages > 0.")
+
+            with col_pdf2:
+                with st.container(border=True):
+                    st.markdown("###### 🏦 Bank Payment Authority Letter (BOI Format)")
+                    b1, b2 = st.columns(2)
+                    chq_no = b1.text_input("Cheque No.", value="000101", key="bank_chq").strip()
+                    chq_dt = b2.date_input("Cheque Date", value=today, key="bank_dt").strftime("%d-%m-%Y")
+                    bank_rows = []
+                    for _, r in active_pay_df.iterrows():
+                        pay_val = float(r["Non_Punch_Net_Pay"])
+                        if pay_val > 0 and is_valid_bank_for_transfer(r["Bank_Account_No"], r["Bank_IFSC_Code"]):
+                            bank_rows.append({
+                                "NAME": r["Worker_Name"],
+                                "AMOUNT": pay_val,
+                                "BENEFICIARY ACCOUNT NO": r["Bank_Account_No"],
+                                "IFSC CODE": r["Bank_IFSC_Code"],
+                                "BANK & BRANCH DETAILS": r["Bank_Branch_Details"]
+                            })
+                    if bank_rows:
+                        bank_pdf = generate_bank_authority_letter_pdf("NEFT/RTGS", bank_rows, chq_no, chq_dt, letterhead_fn)
+                        st.download_button(
+                            label=f"📥 Download Bank Letter PDF ({len(bank_rows)} Accounts • ₹{sum(x['AMOUNT'] for x in bank_rows):,.0f})",
+                            data=bank_pdf,
+                            file_name=f"Bank_Authority_Letter_{ym}.pdf",
+                            mime="application/pdf",
+                            type="primary",
+                            use_container_width=True
+                        )
+                    else:
+                        st.caption("No payable workers with valid Bank A/C & IFSC.")
