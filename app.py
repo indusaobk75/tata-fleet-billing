@@ -289,6 +289,28 @@ TAB_REGISTRY = {
     "Theft & Pilferage Audit": "Fuel"
 }
 
+TAB_DISPLAY_LABELS = {
+    "➕ Employee Enrolment": "Worker Attendance → Employee Enrolment",
+    "📋 Employee Master Register": "Worker Attendance → Master Register & ID Cards",
+    "⚖️ Statutory Wage Rates": "Worker Attendance → Statutory Wage Rates",
+    "Daily Muster Roll (Field Attendance)": "Worker Attendance → Daily Field Muster Roll",
+    "Monthly Attendance Matrix": "Worker Attendance → Monthly Attendance Matrix",
+    "🦺 PPE & Safety Gear Issue": "Worker Attendance → PPE & Safety Gear Issue",
+    "Advance & Expense Register": "Worker Attendance → Advance & Expenses",
+    "Monthly Wages & Payout Summary": "Worker Attendance → Wages, Slips & Bank Letters",
+
+    "Daily Logsheet Entry": "Tata Steel Billing → Daily Logsheet Entry",
+    "Monthly Statement & Abstract": "Tata Steel Billing → Monthly Abstract",
+    "Locked RA Bills Repository": "Tata Steel Billing → Locked RA Bills",
+    "Delivery Order (DO) Contract Management": "Tata Steel Billing → DO Contracts",
+    "Vehicle Fleet Master Mapping": "Tata Steel Billing → Fleet Vehicle Mapping",
+    "Commercial Rate Master": "Tata Steel Billing → Commercial Rate Master",
+
+    "Daily Diesel Issue Slip": "Site Fuel Record → Daily Fuel & Bowser Slip",
+    "Fleet Fuel Benchmark Master": "Site Fuel Record → Vehicle Fuel Benchmark",
+    "Theft & Pilferage Audit": "Site Fuel Record → Variance Audit & Recovery"
+}
+
 WORKSPACES_TREE = [
     {
         "id": "Attendance", "icon": "👷", "title": "Worker Attendance",
@@ -362,6 +384,15 @@ def init_session():
 init_session()
 
 
+def parse_user_allowed_tabs(raw_tabs_str, user_role):
+    if str(user_role).strip().upper() == "ADMIN":
+        return list(TAB_REGISTRY.keys())
+    raw = str(raw_tabs_str or "").strip()
+    if raw.upper() == "ALL":
+        return list(TAB_REGISTRY.keys())
+    return [t.strip() for t in raw.split(",") if t.strip() in TAB_REGISTRY]
+
+
 def login_screen():
     _, c2, _ = st.columns([1, 1.2, 1])
     with c2:
@@ -378,10 +409,12 @@ def login_screen():
                 master_pass = get_effective_admin_password(users_df)
 
                 if u_lower == DEFAULT_ADMIN_USER.lower() and password == master_pass:
+                    all_tabs = list(TAB_REGISTRY.keys())
                     st.session_state.update({
                         "user_authenticated": True, "current_user": DEFAULT_ADMIN_USER,
                         "current_name": DEFAULT_ADMIN_NAME, "current_role": "ADMIN",
-                        "allowed_tabs": list(TAB_REGISTRY.keys()), "allowed_division": "All Divisions"
+                        "allowed_tabs": all_tabs, "allowed_division": "All Divisions",
+                        "active_workspace": "Attendance", "active_subtab": "Daily Muster Roll (Field Attendance)"
                     })
                     st.rerun()
 
@@ -392,21 +425,22 @@ def login_screen():
                         u_row = u_match.iloc[0]
                         if str(u_row.get("Status", "ACTIVE")).strip().upper() == "ACTIVE" and password == str(u_row.get("Password", "")).strip():
                             u_role = str(u_row.get("Role", "USER")).strip().upper()
-                            permitted = list(TAB_REGISTRY.keys()) if u_role == "ADMIN" else [t.strip() for t in str(u_row.get("Allowed_Tabs", "")).split(",") if t.strip() in TAB_REGISTRY]
+                            permitted = parse_user_allowed_tabs(u_row.get("Allowed_Tabs", ""), u_role)
                             raw_div_perm = str(u_row.get("Allowed_Division", "All Divisions")).strip()
                             if u_role == "ADMIN" or not raw_div_perm or "all divisions" in raw_div_perm.lower():
                                 div_perm = "All Divisions"
                             else:
                                 div_perm = raw_div_perm
 
+                            first_tab = permitted[0] if permitted else ""
+                            first_ws = TAB_REGISTRY.get(first_tab, "") if first_tab else ""
+
                             st.session_state.update({
                                 "user_authenticated": True, "current_user": str(u_row["Username"]),
                                 "current_name": str(u_row.get("Full_Name", username)).strip() or username,
-                                "current_role": u_role, "allowed_tabs": permitted, "allowed_division": div_perm
+                                "current_role": u_role, "allowed_tabs": permitted, "allowed_division": div_perm,
+                                "active_subtab": first_tab, "active_workspace": first_ws
                             })
-                            if permitted:
-                                st.session_state.active_subtab = permitted[0]
-                                st.session_state.active_workspace = TAB_REGISTRY.get(permitted[0], "Attendance")
                             st.rerun()
                 st.error("Invalid credentials or inactive account.")
 
@@ -417,13 +451,16 @@ if not st.session_state.user_authenticated:
 
 
 # ----------------- 5. SIDEBAR & TOP HEADER -----------------
+is_admin_session = (str(st.session_state.current_role).upper() == "ADMIN")
+effective_allowed_tabs = list(TAB_REGISTRY.keys()) if is_admin_session else [t for t in st.session_state.allowed_tabs if t in TAB_REGISTRY]
+
 with st.sidebar:
     st.markdown(f"<div style='display: flex; align-items: center; gap: 10px; padding: 2px 4px 12px 4px; margin-bottom: 6px; border-bottom: 1px solid #e2e8f0;'>{INDU_SAO_SVG_LOGO}<div><div style='font-size: 0.94rem; font-weight: 700; color: #0f172a;'>{COMPANY_HEADER['NAME']}</div><div style='font-size: 0.68rem; color: #64748b;'>West Bokaro • ID47</div></div></div>", unsafe_allow_html=True)
 
     for ws in WORKSPACES_TREE:
         ws_id = ws["id"]
-        permitted_submenus = [(d, k) for d, k in ws["submenus"] if st.session_state.current_role == "ADMIN" or k in st.session_state.allowed_tabs]
-        if not permitted_submenus and st.session_state.current_role != "ADMIN":
+        permitted_submenus = [(d, k) for d, k in ws["submenus"] if is_admin_session or k in effective_allowed_tabs]
+        if not permitted_submenus:
             continue
 
         is_open = (st.session_state.active_workspace == ws_id)
@@ -443,7 +480,7 @@ with st.sidebar:
                     st.session_state.selected_worker_card_id = None
                     st.rerun()
 
-    if st.session_state.current_role == "ADMIN":
+    if is_admin_session:
         st.markdown("<hr style='margin: 8px 0; border-top: 1px solid #e2e8f0;' />", unsafe_allow_html=True)
         is_adm = (st.session_state.active_workspace == "Admin")
         if st.button(f"{'▾' if is_adm else '▸'}  ⚙️  Access & Settings", key="nav_ws_admin", use_container_width=True, type="secondary"):
@@ -457,14 +494,16 @@ with st.sidebar:
 
 user_display_name = st.session_state.get("current_name") or st.session_state.get("current_user") or "User"
 initials = "".join([p[0] for p in str(user_display_name).split()[:2] if p]).upper() or "US"
-badge_class = "status-admin" if st.session_state.current_role == "ADMIN" else "status-user"
+badge_class = "status-admin" if is_admin_session else "status-user"
 raw_div_disp = str(st.session_state.allowed_division or "All Divisions")
 div_badge = f" • {raw_div_disp}" if raw_div_disp != "All Divisions" else ""
 
 h1, h2, h3 = st.columns([2.8, 1.5, 0.8], gap="small")
 with h1:
     ws_map = {"Attendance": "Worker Attendance", "Billing": "Tata Steel Billing", "Fuel": "Site Fuel Record", "Admin": "Administration"}
-    st.markdown(f"<div style='display: flex; align-items: center; gap: 8px; height: 34px;'><span style='font-size: 0.84rem; color: #64748b;'>{ws_map.get(st.session_state.active_workspace, '')}</span><span style='color: #cbd5e1;'>/</span><span style='font-size: 0.86rem; color: #0f172a; font-weight: 600;'>{st.session_state.active_subtab}</span></div>", unsafe_allow_html=True)
+    crumb_ws = ws_map.get(st.session_state.active_workspace, "Workspace")
+    crumb_sub = st.session_state.active_subtab or "Access Pending"
+    st.markdown(f"<div style='display: flex; align-items: center; gap: 8px; height: 34px;'><span style='font-size: 0.84rem; color: #64748b;'>{crumb_ws}</span><span style='color: #cbd5e1;'>/</span><span style='font-size: 0.86rem; color: #0f172a; font-weight: 600;'>{crumb_sub}</span></div>", unsafe_allow_html=True)
 with h2:
     st.markdown(f"<div style='display: flex; align-items: center; justify-content: flex-end; gap: 8px; height: 34px;'><div class='top-user-avatar'>{initials}</div><div style='line-height: 1.15;'><div style='font-weight: 600; font-size: 0.8rem; color: #0f172a;'>{user_display_name}</div><span class='status-badge {badge_class}'>{st.session_state.current_role}{div_badge}</span></div></div>", unsafe_allow_html=True)
 with h3:
@@ -475,8 +514,18 @@ with h3:
 st.markdown("<hr style='margin-top: 10px; margin-bottom: 18px; border-top: 1px solid #f1f5f9;' />", unsafe_allow_html=True)
 
 
-# ----------------- 6. MODULE DISPATCHER -----------------
+# ----------------- 6. MODULE DISPATCHER (WITH STRICT RBAC GUARDRAIL) -----------------
 current_view = st.session_state.active_subtab
+
+if not is_admin_session:
+    if not effective_allowed_tabs:
+        st.warning("⚠️ **No Workspace Tabs Assigned:** Your user account currently has zero permitted menus. Please ask the Administrator to assign your workspace tabs under **Access & Settings → User Permissions & Password**.")
+        st.stop()
+    if current_view not in effective_allowed_tabs:
+        current_view = effective_allowed_tabs[0]
+        st.session_state.active_subtab = current_view
+        st.session_state.active_workspace = TAB_REGISTRY.get(current_view, "Attendance")
+
 mod_type = TAB_REGISTRY.get(current_view)
 
 if mod_type == "Attendance":
@@ -495,7 +544,7 @@ elif mod_type == "Fuel":
         st.session_state.current_user, st.session_state.current_role, draw_indu_sao_letterhead,
         load_media_fn=load_media_photo, save_media_fn=save_media_photo
     )
-elif current_view == "User Accounts & RBAC" and st.session_state.current_role == "ADMIN":
+elif current_view == "User Accounts & RBAC" and is_admin_session:
     st.markdown("#### User Accounts, Multi-Division Permissions & Admin Security")
     col_u1, col_u2 = st.columns([1.15, 1.85], gap="large")
 
@@ -530,62 +579,107 @@ elif current_view == "User Accounts & RBAC" and st.session_state.current_role ==
 
         with st.container(border=True):
             st.markdown("###### Provision / Update User")
+            users_df_cur = load_sheet_df("app_users")
             all_divs_avail = get_all_known_divisions()
-            with st.form("create_user_form", clear_on_submit=False):
-                new_username = st.text_input("Username").strip()
-                new_password = st.text_input("Password", type="password").strip()
-                new_name = st.text_input("Full Name").strip()
-                new_contact = st.text_input("Contact Number").strip()
 
-                fc1, fc2 = st.columns(2)
-                new_role = fc1.selectbox("Role", ["USER", "ADMIN"])
-                new_status = fc2.selectbox("Status", ["ACTIVE", "INACTIVE"])
+            existing_non_adm = {}
+            if not users_df_cur.empty and "Username" in users_df_cur.columns:
+                for _, ur in users_df_cur.iterrows():
+                    un_str = str(ur.get("Username", "")).strip()
+                    if un_str and un_str.lower() != DEFAULT_ADMIN_USER.lower():
+                        existing_non_adm[f"{un_str} ({ur.get('Full_Name', '')})"] = ur
 
-                selected_divs = st.multiselect(
-                    "Allowed Workforce Divisions / Departments (Select 1, 2, or more — leave empty for ALL)",
-                    options=all_divs_avail,
-                    placeholder="All Divisions (or select specific divisions like Office Staff, Cleaning...)",
-                    help="This user will ONLY see and mark attendance for employees in their assigned division(s)."
+            load_choice = st.selectbox(
+                "Load Existing User to Edit (or leave as Create New)",
+                options=["➕ Create New User"] + list(existing_non_adm.keys()),
+                key="rbac_load_existing_sel"
+            )
+
+            prefill = existing_non_adm.get(load_choice) if load_choice != "➕ Create New User" else None
+            def_uname = str(prefill.get("Username", "")).strip() if prefill is not None else ""
+            def_pass = str(prefill.get("Password", "")).strip() if prefill is not None else ""
+            def_fname = str(prefill.get("Full_Name", "")).strip() if prefill is not None else ""
+            def_contact = str(prefill.get("Contact_No", "")).strip() if prefill is not None else ""
+            def_role = str(prefill.get("Role", "USER")).strip().upper() if prefill is not None else "USER"
+            if def_role not in ["USER", "ADMIN"]:
+                def_role = "USER"
+            def_status = str(prefill.get("Status", "ACTIVE")).strip().upper() if prefill is not None else "ACTIVE"
+            if def_status not in ["ACTIVE", "INACTIVE"]:
+                def_status = "ACTIVE"
+
+            def_divs = []
+            if prefill is not None:
+                raw_d = str(prefill.get("Allowed_Division", "")).strip()
+                if raw_d and "all divisions" not in raw_d.lower():
+                    def_divs = [d.strip() for d in raw_d.split(",") if d.strip() in all_divs_avail]
+
+            def_tabs = parse_user_allowed_tabs(prefill.get("Allowed_Tabs", ""), "USER") if prefill is not None else []
+
+            new_username = st.text_input("Username", value=def_uname, key=f"rbac_un_{load_choice}").strip()
+            new_password = st.text_input("Password", value=def_pass, type="password", key=f"rbac_pw_{load_choice}").strip()
+            new_name = st.text_input("Full Name", value=def_fname, key=f"rbac_fn_{load_choice}").strip()
+            new_contact = st.text_input("Contact Number", value=def_contact, key=f"rbac_cn_{load_choice}").strip()
+
+            fc1, fc2 = st.columns(2)
+            new_role = fc1.selectbox("Role", ["USER", "ADMIN"], index=0 if def_role == "USER" else 1, key=f"rbac_rl_{load_choice}")
+            new_status = fc2.selectbox("Status", ["ACTIVE", "INACTIVE"], index=0 if def_status == "ACTIVE" else 1, key=f"rbac_st_{load_choice}")
+
+            selected_divs = st.multiselect(
+                "Allowed Workforce Divisions / Departments (Leave empty for ALL)",
+                options=all_divs_avail,
+                default=def_divs,
+                disabled=(new_role == "ADMIN"),
+                placeholder="All Divisions (or select specific departments)...",
+                key=f"rbac_dv_{load_choice}"
+            )
+
+            all_tab_keys = list(TAB_REGISTRY.keys())
+            if new_role == "ADMIN":
+                st.info("🔓 **ADMIN Role** automatically gets full access to all workspaces, menus, and departments.")
+                selected_permissions = all_tab_keys
+            else:
+                selected_permissions = st.multiselect(
+                    "Allowed Workspace Menus / Tabs (Required — Select 1 or more)",
+                    options=all_tab_keys,
+                    default=def_tabs,
+                    format_func=lambda k: TAB_DISPLAY_LABELS.get(k, k),
+                    placeholder="Choose exact tabs this user can access...",
+                    key=f"rbac_tb_{load_choice}"
                 )
 
-                selected_permissions = []
-                for grp_label, grp_id in [("Worker Attendance", "Attendance"), ("Tata Steel Billing", "Billing"), ("Site Fuel Record", "Fuel")]:
-                    with st.expander(grp_label, expanded=(grp_id == "Attendance" or new_role == "ADMIN")):
-                        for t_name, m_t in TAB_REGISTRY.items():
-                            if m_t == grp_id:
-                                if st.checkbox(t_name, key=f"perm_{t_name}_{new_username}", value=(new_role == "ADMIN")):
-                                    selected_permissions.append(t_name)
+            if st.button("💾 Save User Account", use_container_width=True, type="primary", key="rbac_save_user_btn"):
+                if not new_username or not new_password:
+                    st.error("Username and password are required.")
+                elif new_username.lower() == DEFAULT_ADMIN_USER.lower():
+                    st.warning("Use the 'Change Master Admin Password' section above to update the main admin account.")
+                elif new_role == "USER" and len(selected_permissions) == 0:
+                    st.error("❌ Please select at least one Allowed Workspace Menu / Tab for this USER account before saving.")
+                else:
+                    users_df = load_sheet_df("app_users")
+                    users_df["_u_chk"] = users_df["Username"].astype(str).str.strip().str.lower()
+                    has_admin = not users_df[users_df["_u_chk"] == DEFAULT_ADMIN_USER.lower()].empty
+                    users_df = users_df[users_df["_u_chk"] != new_username.lower()].drop(columns=["_u_chk"])
 
-                if st.form_submit_button("Save User Account", use_container_width=True, type="primary"):
-                    if not new_username or not new_password:
-                        st.error("Username and password are required.")
-                    elif new_username.lower() == DEFAULT_ADMIN_USER.lower():
-                        st.warning("Use the 'Change Master Admin Password' section above to update the main admin account.")
-                    else:
-                        users_df = load_sheet_df("app_users")
-                        users_df["_u_chk"] = users_df["Username"].astype(str).str.strip().str.lower()
-                        has_admin = not users_df[users_df["_u_chk"] == DEFAULT_ADMIN_USER.lower()].empty
-                        users_df = users_df[users_df["_u_chk"] != new_username.lower()].drop(columns=["_u_chk"])
+                    div_str_to_save = "All Divisions" if (new_role == "ADMIN" or not selected_divs) else ",".join(selected_divs)
+                    tabs_str_to_save = "ALL" if new_role == "ADMIN" else ",".join(selected_permissions)
 
-                        div_str_to_save = "All Divisions" if (new_role == "ADMIN" or not selected_divs) else ",".join(selected_divs)
-
-                        rows_to_add = []
-                        if not has_admin:
-                            rows_to_add.append({
-                                "Username": DEFAULT_ADMIN_USER, "Password": get_effective_admin_password(users_df),
-                                "Full_Name": DEFAULT_ADMIN_NAME, "Role": "ADMIN", "Allowed_Tabs": "ALL",
-                                "Allowed_Division": "All Divisions", "Status": "ACTIVE",
-                                "Contact_No": "", "Emergency_Contact": "", "Photo_Base64": ""
-                            })
+                    rows_to_add = []
+                    if not has_admin:
                         rows_to_add.append({
-                            "Username": new_username, "Password": new_password, "Full_Name": new_name, "Role": new_role,
-                            "Allowed_Tabs": ",".join(selected_permissions) if new_role != "ADMIN" else "ALL",
-                            "Allowed_Division": div_str_to_save,
-                            "Status": new_status, "Contact_No": new_contact, "Emergency_Contact": "", "Photo_Base64": ""
+                            "Username": DEFAULT_ADMIN_USER, "Password": get_effective_admin_password(users_df),
+                            "Full_Name": DEFAULT_ADMIN_NAME, "Role": "ADMIN", "Allowed_Tabs": "ALL",
+                            "Allowed_Division": "All Divisions", "Status": "ACTIVE",
+                            "Contact_No": "", "Emergency_Contact": "", "Photo_Base64": ""
                         })
-                        if save_sheet_df("app_users", pd.concat([users_df, pd.DataFrame(rows_to_add)], ignore_index=True)[USER_COLUMNS]):
-                            st.success(f"User '{new_username}' saved (Divisions: {div_str_to_save}).")
-                            st.rerun()
+                    rows_to_add.append({
+                        "Username": new_username, "Password": new_password, "Full_Name": new_name, "Role": new_role,
+                        "Allowed_Tabs": tabs_str_to_save,
+                        "Allowed_Division": div_str_to_save,
+                        "Status": new_status, "Contact_No": new_contact, "Emergency_Contact": "", "Photo_Base64": ""
+                    })
+                    if save_sheet_df("app_users", pd.concat([users_df, pd.DataFrame(rows_to_add)], ignore_index=True)[USER_COLUMNS]):
+                        st.success(f"User '{new_username}' saved with {len(selected_permissions)} tab(s) (Divisions: {div_str_to_save}).")
+                        st.rerun()
 
     with col_u2:
         with st.container(border=True):
