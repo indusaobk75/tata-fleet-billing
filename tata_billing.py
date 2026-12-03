@@ -7,9 +7,10 @@ import pandas as pd
 import pdfplumber
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4, landscape
-from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+from reportlab.lib.styles import ParagraphStyle
 from reportlab.platypus import PageBreak, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 import streamlit as st
+
 
 # ----------------- 1. BILLING CALCULATION ENGINE & HELPERS -----------------
 def normalize_do(do_str):
@@ -60,24 +61,34 @@ def parse_any_date(date_val):
     return None
 
 
+def parse_flexible_time(t_val):
+    """Parses any time format reliably: '02:00PM', '02:00 PM', '2:00 pm', '14:00', '14:00:00'."""
+    if pd.isna(t_val) or t_val is None:
+        return None
+    s = str(t_val).strip().upper()
+    if not s or s in ["NAN", "NONE", "NULL", "-", "NO WORK", "OFF", "SUNDAY", "BREAKDOWN"]:
+        return None
+    # Insert space before AM/PM if missing (e.g., '02:00PM' -> '02:00 PM')
+    s = re.sub(r"\s*(AM|PM)$", r" \1", s).strip()
+    # Replace dots with colons (e.g., '08.30 AM' -> '08:30 AM')
+    s = s.replace(".", ":")
+    for fmt in ("%I:%M %p", "%I:%M:%S %p", "%H:%M:%S", "%H:%M", "%I %p"):
+        try:
+            return datetime.datetime.strptime(s, fmt)
+        except Exception:
+            pass
+    return None
+
+
 def format_12hr_time(t_val):
     if pd.isna(t_val) or not str(t_val).strip():
         return "-"
     s = str(t_val).strip()
     if s.lower() in ["nan", "none", "null", "-", "no work"]:
         return "-"
-    try:
-        if "PM" in s.upper() or "AM" in s.upper():
-            dt = pd.to_datetime(s.upper(), format="%I:%M %p")
-            return dt.strftime("%I:%M %p")
-        elif len(s.split(":")) == 3:
-            dt = pd.to_datetime(s, format="%H:%M:%S")
-            return dt.strftime("%I:%M %p")
-        elif len(s.split(":")) == 2:
-            dt = pd.to_datetime(s, format="%H:%M")
-            return dt.strftime("%I:%M %p")
-    except Exception:
-        pass
+    dt = parse_flexible_time(s)
+    if dt is not None:
+        return dt.strftime("%I:%M %p")
     return s
 
 
@@ -137,52 +148,33 @@ def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remar
     gross_work_hours = 0.0
     raw_extra_ot = 0.0
 
-    clean_start = str(start_t).strip().upper() if pd.notna(start_t) and str(start_t).strip() and str(start_t).lower() != "nan" else ""
-    clean_end = str(end_t).strip().upper() if pd.notna(end_t) and str(end_t).strip() and str(end_t).lower() != "nan" else ""
+    t_in = parse_flexible_time(start_t)
+    t_out = parse_flexible_time(end_t)
 
-    has_valid_times = bool(
-        clean_start and clean_end
-        and "NO WORK" not in clean_start and "NO WORK" not in clean_end
-        and clean_start != "-" and clean_end != "-"
-    )
+    if t_in is not None and t_out is not None:
+        if t_out < t_in:
+            t_out += datetime.timedelta(days=1)
 
-    if has_valid_times:
-        try:
-            def parse_t(t_val):
-                t_val = t_val.strip()
-                if "PM" in t_val or "AM" in t_val:
-                    return pd.to_datetime(t_val, format="%I:%M %p")
-                elif len(t_val.split(":")) == 3:
-                    return pd.to_datetime(t_val, format="%H:%M:%S")
-                else:
-                    return pd.to_datetime(t_val, format="%H:%M")
+        gross_work = (t_out - t_in).total_seconds() / 3600.0
+        gross_work_hours = gross_work
 
-            t_in = parse_t(clean_start)
-            t_out = parse_t(clean_end)
-            if t_out < t_in:
-                t_out += datetime.timedelta(days=1)
+        if is_sunday:
+            # Sunday is rest day: full duration minus breakdown is OT (zero lunch deduction)
+            ot_hours = round(max(0.0, gross_work_hours - bd_hours_val), 2)
+        else:
+            # Normal Shift Window: 08:30 AM to 06:30 PM
+            shift_start_std = datetime.datetime.strptime("08:30 AM", "%I:%M %p")
+            shift_end_std = datetime.datetime.strptime("06:30 PM", "%I:%M %p")
 
-            gross_work = (t_out - t_in).total_seconds() / 3600.0
-            gross_work_hours = gross_work
-
-            if is_sunday:
-                # Sunday is rest day: full duration minus breakdown is OT (zero lunch deduction)
-                ot_hours = round(max(0.0, gross_work_hours - bd_hours_val), 2)
-            else:
-                # Normal Shift Window: 08:30 AM to 06:30 PM
-                shift_start_std = pd.to_datetime("08:30 AM", format="%I:%M %p")
-                shift_end_std = pd.to_datetime("06:30 PM", format="%I:%M %p")
-
-                early_ot = max(0.0, (shift_start_std - t_in).total_seconds() / 3600.0)
-                late_ot = max(0.0, (t_out - shift_end_std).total_seconds() / 3600.0)
-                raw_extra_ot = early_ot + late_ot
-        except Exception:
-            gross_work_hours = 10.0
-            raw_extra_ot = 0.0
+            early_ot = max(0.0, (shift_start_std - t_in).total_seconds() / 3600.0)
+            late_ot = max(0.0, (t_out - shift_end_std).total_seconds() / 3600.0)
+            raw_extra_ot = early_ot + late_ot
     elif not is_sunday:
         gross_work_hours = 10.0
 
     actual_working_hours = round(max(0.0, gross_work_hours - bd_hours_val), 2)
+
+    clean_start_up = str(start_t).strip().upper() if pd.notna(start_t) else ""
 
     if is_sunday:
         disp_shift = ""
@@ -191,7 +183,7 @@ def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remar
         disp_shift = "0"
         billable_shift = 0.0
         ot_hours = 0.0
-    elif "NO WORK" in rem_upper or "NO WORK" in clean_start:
+    elif "NO WORK" in rem_upper or "NO WORK" in clean_start_up:
         disp_shift = "0"
         billable_shift = 0.0
         ot_hours = 0.0
@@ -1325,7 +1317,7 @@ def render_billing_module(current_view, load_fn, save_fn):
                 )
 
                 col_st1, col_st2 = st.columns(2)
-                if col_st1.button(f"Save Verified Adjustments for {chosen_view_veh}", disabled=not can_edit_statement):
+                if col_st1.button(f"🔄 Recalculate & Save Adjustments for {chosen_view_veh}", disabled=not can_edit_statement):
                     fresh_logs = load_fn("fleet_daily_logsheets")
                     if fresh_logs.empty or "Vehicle_No" not in fresh_logs.columns:
                         fresh_logs = pd.DataFrame(columns=required_log_cols)
@@ -1355,6 +1347,8 @@ def render_billing_module(current_view, load_fn, save_fn):
                                 r_rem,
                             )
                             row_copy = er.to_dict()
+                            row_copy["START_TIME"] = format_12hr_time(r_s) if r_s != "-" else "-"
+                            row_copy["END_TIME"] = format_12hr_time(r_e) if r_e != "-" else "-"
                             row_copy["NO_OF_SHIFTS"] = d_s_new
                             row_copy["OVERTIME_HRS"] = f"{ot_new:.2f}" if ot_new > 0 else "0"
                             row_copy["TOTAL_RUNNING_KM"] = f"{r_u_new:.2f}"
