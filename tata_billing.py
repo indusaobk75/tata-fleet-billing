@@ -319,9 +319,7 @@ def detect_meter_gap_rows(stmt_df):
     Never modifies the data or appears in client PDF/Excel exports.
     """
     gap_indices = set()
-    gap_details = []
     prev_out = None
-    prev_date = None
 
     for idx, r in stmt_df.iterrows():
         m_in_raw = str(r.get("METER_START", "")).strip()
@@ -338,13 +336,10 @@ def detect_meter_gap_rows(stmt_df):
         if m_in is not None and m_in > 0:
             if prev_out is not None and abs(m_in - prev_out) > 0.01:
                 gap_indices.add(idx)
-                diff_val = round(m_in - prev_out, 2)
-                gap_details.append(f"{r.get('DATE')} (Prev {prev_date}: {prev_out:.1f} → Curr: {m_in:.1f}, Diff: {diff_val:+.1f})")
         if m_out is not None and m_out > 0:
             prev_out = m_out
-            prev_date = str(r.get("DATE", ""))
 
-    return gap_indices, gap_details
+    return gap_indices
 
 
 def _extract_equipment_tokens(text_str):
@@ -709,7 +704,6 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
             except Exception:
                 pass
 
-        # Skip printing blank statement pages for vehicles with 0 shifts, 0 OT, and 0 run in this period
         if v_working_shifts <= 0 and v_ot_hrs <= 0 and v_meter_run_units <= 0:
             continue
 
@@ -1320,7 +1314,6 @@ def render_billing_module(current_view, load_fn, save_fn):
                     except Exception:
                         pass
 
-                # Zero-activity vehicle filter for PDF/Excel exports
                 if v_shifts > 0 or v_ot > 0 or v_meter_run > 0:
                     active_export_statements[v] = v_statement
 
@@ -1360,28 +1353,42 @@ def render_billing_module(current_view, load_fn, save_fn):
                 )
                 st.write(f"Displaying sequential calendar entries ({start_date_input.strftime('%d-%b')} to {end_date_input.strftime('%d-%b-%Y')}) for **{chosen_view_veh}**.")
 
-                raw_stmt_df = veh_full_statements[chosen_view_veh]
-                gap_idx_set, gap_notes = detect_meter_gap_rows(raw_stmt_df)
-
-                if gap_notes:
-                    st.warning(f"🟡 **Internal Audit Check (Highlighted Yellow Below):** Meter reading jump detected on: {' | '.join(gap_notes)}")
-
-                def _highlight_meter_gap_row(row):
-                    if row.name in gap_idx_set:
-                        return ["background-color: #FEF08A; color: #0F172A;"] * len(row)
-                    return [""] * len(row)
-
-                styled_stmt = raw_stmt_df.style.apply(_highlight_meter_gap_row, axis=1)
+                raw_stmt_df = veh_full_statements[chosen_view_veh].copy()
+                gap_idx_set = detect_meter_gap_rows(raw_stmt_df)
 
                 can_edit_statement = (not is_bill_already_locked) or authorize_overwrite
 
-                edited_stmt = st.data_editor(
-                    styled_stmt,
-                    num_rows="fixed",
-                    use_container_width=True,
-                    key=f"stmt_edit_{chosen_view_veh}",
-                    disabled=not can_edit_statement,
-                )
+                if gap_idx_set:
+                    st.warning("🟡 Meter reading jump detected (highlighted yellow below).")
+
+                    def _highlight_meter_gap_row(row):
+                        if row.name in gap_idx_set:
+                            return ["background-color: #FEF08A; color: #0F172A; font-weight: 600;"] * len(row)
+                        return [""] * len(row)
+
+                    # Visual highlighted table (st.dataframe renders full yellow row background reliably)
+                    st.dataframe(
+                        raw_stmt_df.style.apply(_highlight_meter_gap_row, axis=1),
+                        use_container_width=True,
+                        hide_index=True
+                    )
+
+                    with st.expander("✏️ Edit Duty Log Entries", expanded=False):
+                        edited_stmt = st.data_editor(
+                            raw_stmt_df,
+                            num_rows="fixed",
+                            use_container_width=True,
+                            key=f"stmt_edit_{chosen_view_veh}",
+                            disabled=not can_edit_statement,
+                        )
+                else:
+                    edited_stmt = st.data_editor(
+                        raw_stmt_df,
+                        num_rows="fixed",
+                        use_container_width=True,
+                        key=f"stmt_edit_{chosen_view_veh}",
+                        disabled=not can_edit_statement,
+                    )
 
                 col_st1, col_st2 = st.columns(2)
                 if col_st1.button(f"🔄 Recalculate & Save Adjustments for {chosen_view_veh}", disabled=not can_edit_statement):
@@ -1696,7 +1703,6 @@ def render_billing_module(current_view, load_fn, save_fn):
 
             for v in assigned_v:
                 v_stmt = generate_tenure_statement(v, start_dt_calc, end_dt_calc, df_logs)
-                # Zero-activity filter for locked bill PDF/Excel exports
                 v_s_chk = pd.to_numeric(v_stmt["NO_OF_SHIFTS"], errors="coerce").fillna(0.0).sum()
                 v_o_chk = pd.to_numeric(v_stmt["OVERTIME_HRS"], errors="coerce").fillna(0.0).sum()
                 v_r_chk = pd.to_numeric(v_stmt["TOTAL_RUNNING_KM"], errors="coerce").fillna(0.0).sum()
