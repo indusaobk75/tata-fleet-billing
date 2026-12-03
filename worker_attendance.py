@@ -88,6 +88,10 @@ PPE_ISSUE_COLS = [
     "Old_Item_Returned", "Issued_By", "Remarks"
 ]
 
+FUEL_ALLOWANCE_COLS = [
+    "Worker_ID", "Worker_Name", "Division", "Monthly_Fuel_Allowance", "Updated_By", "Updated_At"
+]
+
 WORKER_MASTER_COLS = [
     "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "Division", "Designation",
     "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
@@ -603,6 +607,22 @@ def get_active_ppe_policies_df(load_fn):
     return df
 
 
+def get_fuel_allowance_map(load_fn):
+    """Returns dict {Worker_ID: Monthly_Fuel_Allowance_Float} from 'worker_fuel_allowances' sheet."""
+    f_map = {}
+    try:
+        df = load_fn("worker_fuel_allowances")
+        if df is not None and not df.empty and "Worker_ID" in df.columns and "Monthly_Fuel_Allowance" in df.columns:
+            for _, r in df.iterrows():
+                wid = str(r.get("Worker_ID", "")).strip()
+                amt = float(pd.to_numeric(r.get("Monthly_Fuel_Allowance", 0.0), errors="coerce") or 0.0)
+                if wid and amt > 0:
+                    f_map[wid] = amt
+    except Exception:
+        pass
+    return f_map
+
+
 def export_df_to_excel_bytes(df_to_export, sheet_name="Master_Roster"):
     buf = io.BytesIO()
     try:
@@ -875,7 +895,9 @@ def parse_and_validate_bulk_roster_df(b_df, existing_w_df, rate_lookup, is_div_r
             })
 
     return update_items, new_rows, unchanged_count, error_rows
-    # ----------------- EXACT TATA STEEL FORM XVI & FORM XVII PARSERS -----------------
+
+
+# ----------------- EXACT TATA STEEL FORM XVI & FORM XVII PARSERS -----------------
 def parse_tata_form_xvi_file(uploaded_file, target_ym):
     y_i = int(target_ym.split("-")[0])
     m_i = int(target_ym.split("-")[1])
@@ -1127,7 +1149,7 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
     return pd.DataFrame(records)
 
 
-# ----------------- PAYROLL & ADVANCE CARRY-FORWARD ENGINE -----------------
+# ----------------- PAYROLL & ADVANCE CARRY-FORWARD ENGINE (OPTION 1 PRO-RATA FUEL) -----------------
 def calculate_statutory_pf_esic(punch_wages_only, stat_cfg=None):
     if punch_wages_only <= 0:
         return 0.0, 0.0
@@ -1155,8 +1177,9 @@ def classify_advance_category(payment_mode, remarks):
     return "Cash/UPI"
 
 
-def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg=None):
+def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg=None, fuel_map=None):
     target_ym = f"{sel_year}-{month_num:02d}"
+    fuel_lookup = fuel_map or {}
     all_periods = set([target_ym])
     if not adv_df.empty and "Date" in adv_df.columns:
         for d in adv_df["Date"].astype(str):
@@ -1257,16 +1280,20 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
                     f17_days = float(pd.to_numeric(tm["Approved_Days"], errors="coerce").fillna(0.0).sum())
                     f17_net = float(pd.to_numeric(tm["Net_Amount_Paid"], errors="coerce").fillna(0.0).sum())
 
+            working_days_in_month = count_working_days_for_worker(y_i, m_i, w_wo)
+            monthly_fuel_cap = float(fuel_lookup.get(wid, 0.0))
+
             is_f17_higher = False
 
             if wwtype == "MONTHLY_FIXED":
-                working_days_in_month = count_working_days_for_worker(y_i, m_i, w_wo)
                 per_day_fixed = wrate / float(working_days_in_month)
                 total_paid_days = min(float(working_days_in_month), punch_days + non_punch_days + paid_leave_days)
-                gross_total = round(per_day_fixed * total_paid_days, 0)
+                fuel_allowance_earned = round(min(monthly_fuel_cap, (monthly_fuel_cap / float(working_days_in_month)) * total_paid_days), 0) if (monthly_fuel_cap > 0 and total_paid_days > 0) else 0.0
+                base_gross = round(per_day_fixed * total_paid_days, 0)
+                gross_total = base_gross + fuel_allowance_earned
                 pf_ded = 0.0
                 esic_ded = 0.0
-                if f17_net > gross_total and f17_net > 0:
+                if f17_net > base_gross and f17_net > 0:
                     is_f17_higher = True
                 adjustable_pool = max(0.0, gross_total - f17_net)
                 adv_deducted = min(total_adv_due, adjustable_pool)
@@ -1274,17 +1301,20 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
                 non_punch_take_home = max(0.0, adjustable_pool - adv_deducted)
                 total_net_payable = f17_net + non_punch_take_home
             else:
-                total_paid_days = punch_days + non_punch_days
+                total_paid_days = punch_days + non_punch_days + paid_leave_days
+                eligible_fuel_days = min(float(working_days_in_month), total_paid_days)
+                fuel_allowance_earned = round(min(monthly_fuel_cap, (monthly_fuel_cap / float(working_days_in_month)) * eligible_fuel_days), 0) if (monthly_fuel_cap > 0 and eligible_fuel_days > 0) else 0.0
+
                 punch_gross = round(punch_days * wrate, 0)
                 ot_pay = (wrate / 8.0) * ot_hrs
-                non_punch_gross = round((non_punch_days * wrate) + ot_pay, 0)
+                non_punch_gross = round(((non_punch_days + paid_leave_days) * wrate) + ot_pay + fuel_allowance_earned, 0)
                 gross_total = punch_gross + non_punch_gross
 
                 pf_ded, esic_ded = calculate_statutory_pf_esic(punch_gross, stat_cfg)
                 agreed_net_before_adv = max(0.0, gross_total - pf_ded - esic_ded)
 
                 if f17_net > 0:
-                    if f17_net > agreed_net_before_adv and non_punch_days == 0:
+                    if f17_net > (agreed_net_before_adv - fuel_allowance_earned) and non_punch_days == 0 and paid_leave_days == 0:
                         is_f17_higher = True
                     balance_topup_pool = max(0.0, agreed_net_before_adv - f17_net)
                 else:
@@ -1308,6 +1338,8 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
                     "Paid_Leave_Days": paid_leave_days, "Total_Days": total_paid_days,
                     "OT_Hours": ot_hrs, "Form_XVII_Days": f17_days, "Form_XVII_Net": f17_net,
                     "Is_F17_Higher": is_f17_higher,
+                    "Fuel_Allowance_Cap": monthly_fuel_cap,
+                    "Fuel_Allowance": fuel_allowance_earned,
                     "Gross_Wages": gross_total, "PF_Deduction": pf_ded, "ESIC_Deduction": esic_ded,
                     "Opening_Advance": opening_adv, "Month_New_Advance": new_adv,
                     "Adv_Cash_UPI": adv_cat_totals["Cash/UPI"],
@@ -1580,8 +1612,9 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
         pdf.set_xy(x0 + 3.0, y0 + 19.6)
         b_disp = s["Bank_Account_No"] if s["Bank_Account_No"] else "Cash"
         i_disp = s["Bank_IFSC_Code"] if s["Bank_IFSC_Code"] else "N/A"
-        pdf.cell(94, 4.0, f"Dept: {s['Division']}  |  Rate: Rs.{s['Base_Rate']:.0f}")
-        pdf.cell(86, 4.0, f"A/C: {b_disp} ({i_disp})", align="R")
+        fuel_tag = f"  |  Fuel Allw: Rs.{s['Fuel_Allowance']:,.0f}" if float(s.get("Fuel_Allowance", 0)) > 0 else ""
+        pdf.cell(104, 4.0, f"Dept: {s['Division']}  |  Rate: Rs.{s['Base_Rate']:.0f}{fuel_tag}")
+        pdf.cell(76, 4.0, f"A/C: {b_disp} ({i_disp})", align="R")
 
         t_y = y0 + 25.0
         pdf.set_fill_color(241, 245, 249)
@@ -1611,6 +1644,8 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
         pdf.cell(w_cols[7], 7.2, f"Rs.{s['Net_Payable']:,.0f}/-", border=1, align="R", fill=True)
 
         adv_parts = []
+        if float(s.get("Fuel_Allowance", 0)) > 0:
+            adv_parts.append(f"Fuel Allw (Pro-Rata): Rs.{s['Fuel_Allowance']:,.0f}")
         if float(s.get("Opening_Advance", 0)) > 0:
             adv_parts.append(f"Prev. Bal: Rs.{s['Opening_Advance']:,.0f}")
         if float(s.get("Adv_Cash_UPI", 0)) > 0:
@@ -1618,7 +1653,7 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
         if float(s.get("Adv_PPE_Tools", 0)) > 0:
             adv_parts.append(f"PPE/Tools: Rs.{s['Adv_PPE_Tools']:,.0f}")
         if float(s.get("Adv_Fuel", 0)) > 0:
-            adv_parts.append(f"Fuel: Rs.{s['Adv_Fuel']:,.0f}")
+            adv_parts.append(f"Fuel Adv: Rs.{s['Adv_Fuel']:,.0f}")
         if float(s.get("Adv_Theft_Loss", 0)) > 0:
             adv_parts.append(f"Theft/Loss: Rs.{s['Adv_Theft_Loss']:,.0f}")
         if float(s.get("Closing_Carry_Forward", 0)) > 0:
@@ -1628,7 +1663,7 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
             pdf.set_font("Helvetica", "B", 6.8)
             pdf.set_text_color(30, 41, 59)
             pdf.set_xy(x0 + 3.0, y0 + 40.5)
-            pdf.cell(180, 4.0, "Adv. Breakup: " + "  |  ".join(adv_parts))
+            pdf.cell(180, 4.0, "Breakup: " + "  |  ".join(adv_parts))
 
         pdf.set_text_color(15, 23, 42)
         pdf.set_font("Helvetica", "B", 7.6)
@@ -2031,6 +2066,7 @@ def render_attendance_module(
         tata_all = load_fn("tata_form_xvii")
         ppe_all = load_fn("ppe_issue_log")
         stat_cfg = get_active_statutory_config(load_fn)
+        fuel_map = get_fuel_allowance_map(load_fn)
 
         if st.session_state.selected_worker_card_id:
             target_wid = st.session_state.selected_worker_card_id
@@ -2096,8 +2132,8 @@ def render_attendance_module(
                 with p_c1:
                     f_disp = f" • S/o W/o: **{emp_father}**" if emp_father else ""
                     st.markdown(f"### {emp_name} (`{target_wid}`)")
-                    st.markdown(f"**Department:** {emp_div}{f_disp}  |  **Role:** {emp_role}")
-                    st.markdown(f"**Category:** `{emp_skill}` ({emp_wage_type})  |  **Rate:** **₹{emp_rate:,.0f}**  |  **Off:** `{emp_wo}`  |  **Status:** `{emp_status}`")
+                    st.markdown(f"**Department:** {emp_div}{f_disp}  |  **Role:** {emp_role}")
+                    st.markdown(f"**Category:** `{emp_skill}` ({emp_wage_type})  |  **Rate:** **₹{emp_rate:,.0f}**  |  **Off:** `{emp_wo}`  |  **Status:** `{emp_status}`")
 
                 with p_c2:
                     st.markdown("###### 🏦 Bank Account Mapping")
@@ -2194,7 +2230,7 @@ def render_attendance_module(
                                 st.rerun()
 
             today_dt = datetime.date.today()
-            cur_payroll_map = compute_monthly_payroll_and_advances(w_table_full, muster_all, adv_all, tata_all, today_dt.year, today_dt.month, stat_cfg)
+            cur_payroll_map = compute_monthly_payroll_and_advances(w_table_full, muster_all, adv_all, tata_all, today_dt.year, today_dt.month, stat_cfg, fuel_map)
             emp_cf_bal = cur_payroll_map.get(target_wid, {}).get("Closing_Carry_Forward", 0.0)
 
             emp_muster = muster_all[muster_all["Worker_ID"].astype(str) == target_wid].copy() if not muster_all.empty else pd.DataFrame()
@@ -2426,18 +2462,17 @@ def render_attendance_module(
                     mime=roster_mime,
                     type="secondary"
                 )
-
-    # 4. DAILY FIELD MUSTER ROLL (MULTI-DIVISION SCOPED)
+                # 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
     elif current_view == "Daily Muster Roll (Field Attendance)":
         st.markdown("#### Daily Field Muster Roll")
-        st.caption("Multi-Department Attendance Lock, Employee Week-Off Lock, Paid Leave (L), and 90-Day Audit Trail")
+        st.caption("Daily Entry, Worker-Wise Full Month Calendar, Bulk Monthly Excel Upload, and 90-Day Audit Trail")
 
         w_master = filter_workers_by_allowed_division(load_fn("worker_master"), allowed_division if is_div_restricted else "All Divisions")
         if w_master.empty or "Worker_ID" not in w_master.columns:
             st.warning("No employees available in your assigned department(s).")
             return
 
-        active_workers = w_master[w_master["Status"].astype(str).str.upper() == "ACTIVE"].copy()
+        active_workers_all = w_master[w_master["Status"].astype(str).str.upper() == "ACTIVE"].copy()
         muster_df = load_fn("muster_roll")
 
         avail_m_divs = allowed_div_list if is_div_restricted else get_available_divisions(w_master)
@@ -2446,202 +2481,439 @@ def render_attendance_module(
         else:
             m_div_opts = ["All Assigned Departments" if is_div_restricted else "All Divisions"] + avail_m_divs
 
-        top_m1, top_m2, top_m3 = st.columns([1.1, 1.2, 1.2])
-        with top_m1:
-            muster_date = st.date_input("Select Date", value=datetime.date.today(), key="muster_dt_pick")
-            muster_date_str = muster_date.strftime("%Y-%m-%d")
-            selected_weekday_name = muster_date.strftime("%A")
-        with top_m2:
-            sel_division = st.selectbox("Department / Division", m_div_opts, disabled=(len(m_div_opts) == 1), key="muster_div_filter")
-        with top_m3:
-            st.metric(f"Active Crew ({selected_weekday_name})", len(active_workers))
-
-        is_all_scope = sel_division in ["All Divisions", "All Assigned Departments"]
-        if not is_all_scope:
-            active_workers = active_workers[active_workers["Division"].astype(str).str.strip() == sel_division]
-
-        allowed_wids_set = set(active_workers["Worker_ID"].astype(str).tolist())
-        day_records = muster_df[muster_df["Date"].astype(str) == muster_date_str] if not muster_df.empty and "Date" in muster_df.columns else pd.DataFrame()
-        if not day_records.empty and "Worker_ID" in day_records.columns:
-            div_day_records = day_records[day_records["Worker_ID"].astype(str).isin(allowed_wids_set)].copy()
-        else:
-            div_day_records = pd.DataFrame()
-
-        is_date_already_logged = (not div_day_records.empty)
-        supervisor_locked_out = is_date_already_logged and (not is_admin)
-
-        admin_unlock_wo = False
-        if is_admin:
-            admin_unlock_wo = st.checkbox(f"🔓 Admin Approval: Unlock Weekly-Off Duty for {muster_date.strftime('%d %b %Y')} ({selected_weekday_name})", value=False, key=f"adm_wo_unlock_{muster_date_str}")
-
-        ym_prefix = muster_date.strftime("%Y-%m")
-        m_dates_sub = muster_df[muster_df["Date"].astype(str).str.startswith(ym_prefix)] if not muster_df.empty and "Date" in muster_df.columns else pd.DataFrame()
-        if not m_dates_sub.empty and "Worker_ID" in m_dates_sub.columns:
-            m_dates_sub = m_dates_sub[m_dates_sub["Worker_ID"].astype(str).isin(allowed_wids_set)]
-        logged_dates_this_month = sorted(m_dates_sub["Date"].astype(str).unique().tolist()) if not m_dates_sub.empty else []
-
-        if is_date_already_logged:
-            sup_by = str(div_day_records.iloc[0].get("Supervisor", "Admin"))
-            p_cnt = len(div_day_records[div_day_records["Attendance"] == "P"])
-            wo_cnt = len(div_day_records[div_day_records["Attendance"] == "WO"])
-            if supervisor_locked_out:
-                st.error(f"🔒 **LOCKED (ALREADY SUBMITTED)** for **{muster_date.strftime('%d %b %Y')}** ({len(div_day_records)} workers • {p_cnt} Present, {wo_cnt} Week-Off • Logged by `{sup_by}`). Contact Admin for changes.")
-            else:
-                st.success(f"🟢 **SAVED / ALREADY LOGGED** for **{muster_date.strftime('%d %b %Y')}** ({len(div_day_records)} workers • {p_cnt} Present, {wo_cnt} Week-Off • Logged by `{sup_by}`). Admin Edit Mode Active.")
-        else:
-            st.warning(f"🟡 **PENDING — NOT LOGGED YET** for **{muster_date.strftime('%d %b %Y')} ({selected_weekday_name})**.")
-
-        days_in_m = calendar.monthrange(muster_date.year, muster_date.month)[1]
-        logged_day_nums = {int(d.split("-")[2]) for d in logged_dates_this_month if len(d.split("-")) == 3}
-        badges_html = "".join([
-            f"<span style='display:inline-block; background:#dcfce7; color:#166534; border:1px solid #86efac; border-radius:5px; padding:1px 6px; margin:2px; font-size:0.74rem; font-weight:700;'>{d_num:02d} ✓</span>"
-            if d_num in logged_day_nums else
-            f"<span style='display:inline-block; background:#f8fafc; color:#94a3b8; border:1px solid #e2e8f0; border-radius:5px; padding:1px 6px; margin:2px; font-size:0.74rem;'>{d_num:02d}</span>"
-            for d_num in range(1, days_in_m + 1)
+        tab_daily, tab_worker_month, tab_bulk_month = st.tabs([
+            "📅 Daily Duty Entry",
+            "🗓️ Worker-Wise Full Month Calendar",
+            "📥 Bulk Monthly Excel Upload"
         ])
-        st.markdown(f"<div style='background:#ffffff; border:1px solid #e2e8f0; border-radius:10px; padding:8px 12px; margin-bottom:10px;'><div style='font-size:0.76rem; font-weight:600; color:#334155; margin-bottom:4px;'>📅 {muster_date.strftime('%B %Y')} Entry Status ({sel_division}):</div><div>{badges_html}</div></div>", unsafe_allow_html=True)
 
-        cache_key = f"att_state_{muster_date_str}_{sel_division}"
-        if cache_key not in st.session_state:
-            st.session_state[cache_key] = {}
-            for _, w in active_workers.iterrows():
-                wid = str(w["Worker_ID"])
-                w_wo_day = normalize_week_off(w.get("Week_Off_Day", "Sunday"))
-                def_att = "WO" if (w_wo_day == selected_weekday_name) else "P"
-                def_ot, def_loc = 0.0, "Punch"
-                if not day_records.empty and "Worker_ID" in day_records.columns:
-                    match_prev = day_records[day_records["Worker_ID"].astype(str) == wid]
-                    if not match_prev.empty:
-                        r0 = match_prev.iloc[0]
-                        def_att = str(r0.get("Attendance", def_att))
-                        def_ot = float(r0.get("OT_Hours", 0.0) or 0.0)
-                        def_loc = normalize_duty_type(r0.get("Duty_Location", "Punch"))
-                st.session_state[cache_key][wid] = {"att": def_att, "ot": def_ot, "loc": def_loc}
+        # --- TAB 1: DAILY DUTY ENTRY ---
+        with tab_daily:
+            active_workers = active_workers_all.copy()
+            top_m1, top_m2, top_m3 = st.columns([1.1, 1.2, 1.2])
+            with top_m1:
+                muster_date = st.date_input("Select Date", value=datetime.date.today(), key="muster_dt_pick")
+                muster_date_str = muster_date.strftime("%Y-%m-%d")
+                selected_weekday_name = muster_date.strftime("%A")
+            with top_m2:
+                sel_division = st.selectbox("Department / Division", m_div_opts, disabled=(len(m_div_opts) == 1), key="muster_div_filter")
+            with top_m3:
+                st.metric(f"Active Crew ({selected_weekday_name})", len(active_workers))
 
-        if not supervisor_locked_out:
-            with st.container(border=True):
-                st.markdown("###### ⚡ Selective Quick-Mark Tool")
-                worker_map = {
-                    f"{r['Worker_ID']} — {r['Full_Name']}" + (f" (S/o W/o {r['Father_Husband_Name']})" if str(r.get("Father_Husband_Name", "")).strip() else ""): str(r["Worker_ID"])
-                    for _, r in active_workers.iterrows()
-                }
-                wo_lookup_map = {str(r["Worker_ID"]): (normalize_week_off(r.get("Week_Off_Day", "Sunday")) == selected_weekday_name) for _, r in active_workers.iterrows()}
+            is_all_scope = sel_division in ["All Divisions", "All Assigned Departments"]
+            if not is_all_scope:
+                active_workers = active_workers[active_workers["Division"].astype(str).str.strip() == sel_division]
 
-                sm_c1, sm_c2, sm_c3 = st.columns([2.0, 1.3, 1.0])
-                with sm_c1:
-                    chosen_labels = st.multiselect("Choose Workers", options=list(worker_map.keys()), placeholder="Leave empty for ALL unlocked workers...", label_visibility="collapsed")
-                with sm_c2:
-                    bulk_action = st.selectbox("Quick Action", ["Present — Punch", "Present — Non-Punch", "Half Day (HD) — Punch", "Half Day (HD) — Non-Punch", "Paid Leave (L)", "Absent (A)", "Week Off (WO)"], label_visibility="collapsed")
-                with sm_c3:
-                    if st.button("Apply to Selected", type="primary", use_container_width=True):
-                        target_wids = [worker_map[l] for l in chosen_labels] if chosen_labels else list(worker_map.values())
-                        for wid in target_wids:
-                            if wo_lookup_map.get(wid, False) and not admin_unlock_wo:
-                                continue
-                            if wid in st.session_state[cache_key]:
-                                if bulk_action == "Present — Punch":
-                                    st.session_state[cache_key][wid].update({"att": "P", "loc": "Punch"})
-                                elif bulk_action == "Present — Non-Punch":
-                                    st.session_state[cache_key][wid].update({"att": "P", "loc": "Non-Punch"})
-                                elif bulk_action == "Half Day (HD) — Punch":
-                                    st.session_state[cache_key][wid].update({"att": "HD", "loc": "Punch"})
-                                elif bulk_action == "Half Day (HD) — Non-Punch":
-                                    st.session_state[cache_key][wid].update({"att": "HD", "loc": "Non-Punch"})
-                                elif bulk_action == "Paid Leave (L)":
-                                    st.session_state[cache_key][wid]["att"] = "L"
-                                elif bulk_action == "Absent (A)":
-                                    st.session_state[cache_key][wid]["att"] = "A"
-                                elif bulk_action == "Week Off (WO)":
-                                    st.session_state[cache_key][wid]["att"] = "WO"
+            allowed_wids_set = set(active_workers["Worker_ID"].astype(str).tolist())
+            day_records = muster_df[muster_df["Date"].astype(str) == muster_date_str] if not muster_df.empty and "Date" in muster_df.columns else pd.DataFrame()
+            if not day_records.empty and "Worker_ID" in day_records.columns:
+                div_day_records = day_records[day_records["Worker_ID"].astype(str).isin(allowed_wids_set)].copy()
+            else:
+                div_day_records = pd.DataFrame()
+
+            is_date_already_logged = (not div_day_records.empty)
+            supervisor_locked_out = is_date_already_logged and (not is_admin)
+
+            admin_unlock_wo = False
+            if is_admin:
+                admin_unlock_wo = st.checkbox(f"🔓 Admin Approval: Unlock Weekly-Off Duty for {muster_date.strftime('%d %b %Y')} ({selected_weekday_name})", value=False, key=f"adm_wo_unlock_{muster_date_str}")
+
+            ym_prefix = muster_date.strftime("%Y-%m")
+            m_dates_sub = muster_df[muster_df["Date"].astype(str).str.startswith(ym_prefix)] if not muster_df.empty and "Date" in muster_df.columns else pd.DataFrame()
+            if not m_dates_sub.empty and "Worker_ID" in m_dates_sub.columns:
+                m_dates_sub = m_dates_sub[m_dates_sub["Worker_ID"].astype(str).isin(allowed_wids_set)]
+            logged_dates_this_month = sorted(m_dates_sub["Date"].astype(str).unique().tolist()) if not m_dates_sub.empty else []
+
+            if is_date_already_logged:
+                sup_by = str(div_day_records.iloc[0].get("Supervisor", "Admin"))
+                p_cnt = len(div_day_records[div_day_records["Attendance"] == "P"])
+                wo_cnt = len(div_day_records[div_day_records["Attendance"] == "WO"])
+                if supervisor_locked_out:
+                    st.error(f"🔒 **LOCKED (ALREADY SUBMITTED)** for **{muster_date.strftime('%d %b %Y')}** ({len(div_day_records)} workers • {p_cnt} Present, {wo_cnt} Week-Off • Logged by `{sup_by}`). Contact Admin for changes.")
+                else:
+                    st.success(f"🟢 **SAVED / ALREADY LOGGED** for **{muster_date.strftime('%d %b %Y')}** ({len(div_day_records)} workers • {p_cnt} Present, {wo_cnt} Week-Off • Logged by `{sup_by}`). Admin Edit Mode Active.")
+            else:
+                st.warning(f"🟡 **PENDING — NOT LOGGED YET** for **{muster_date.strftime('%d %b %Y')} ({selected_weekday_name})**.")
+
+            days_in_m = calendar.monthrange(muster_date.year, muster_date.month)[1]
+            logged_day_nums = {int(d.split("-")[2]) for d in logged_dates_this_month if len(d.split("-")) == 3}
+            badges_html = "".join([
+                f"<span style='display:inline-block; background:#dcfce7; color:#166534; border:1px solid #86efac; border-radius:5px; padding:1px 6px; margin:2px; font-size:0.74rem; font-weight:700;'>{d_num:02d} ✓</span>"
+                if d_num in logged_day_nums else
+                f"<span style='display:inline-block; background:#f8fafc; color:#94a3b8; border:1px solid #e2e8f0; border-radius:5px; padding:1px 6px; margin:2px; font-size:0.74rem;'>{d_num:02d}</span>"
+                for d_num in range(1, days_in_m + 1)
+            ])
+            st.markdown(f"<div style='background:#ffffff; border:1px solid #e2e8f0; border-radius:10px; padding:8px 12px; margin-bottom:10px;'><div style='font-size:0.76rem; font-weight:600; color:#334155; margin-bottom:4px;'>📅 {muster_date.strftime('%B %Y')} Entry Status ({sel_division}):</div><div>{badges_html}</div></div>", unsafe_allow_html=True)
+
+            cache_key = f"att_state_{muster_date_str}_{sel_division}"
+            if cache_key not in st.session_state:
+                st.session_state[cache_key] = {}
+                for _, w in active_workers.iterrows():
+                    wid = str(w["Worker_ID"])
+                    w_wo_day = normalize_week_off(w.get("Week_Off_Day", "Sunday"))
+                    def_att = "WO" if (w_wo_day == selected_weekday_name) else "P"
+                    def_ot, def_loc = 0.0, "Punch"
+                    if not day_records.empty and "Worker_ID" in day_records.columns:
+                        match_prev = day_records[day_records["Worker_ID"].astype(str) == wid]
+                        if not match_prev.empty:
+                            r0 = match_prev.iloc[0]
+                            def_att = str(r0.get("Attendance", def_att))
+                            def_ot = float(r0.get("OT_Hours", 0.0) or 0.0)
+                            def_loc = normalize_duty_type(r0.get("Duty_Location", "Punch"))
+                    st.session_state[cache_key][wid] = {"att": def_att, "ot": def_ot, "loc": def_loc}
+
+            if not supervisor_locked_out:
+                with st.container(border=True):
+                    st.markdown("###### ⚡ Selective Quick-Mark Tool")
+                    worker_map = {
+                        f"{r['Worker_ID']} — {r['Full_Name']}" + (f" (S/o W/o {r['Father_Husband_Name']})" if str(r.get("Father_Husband_Name", "")).strip() else ""): str(r["Worker_ID"])
+                        for _, r in active_workers.iterrows()
+                    }
+                    wo_lookup_map = {str(r["Worker_ID"]): (normalize_week_off(r.get("Week_Off_Day", "Sunday")) == selected_weekday_name) for _, r in active_workers.iterrows()}
+
+                    sm_c1, sm_c2, sm_c3 = st.columns([2.0, 1.3, 1.0])
+                    with sm_c1:
+                        chosen_labels = st.multiselect("Choose Workers", options=list(worker_map.keys()), placeholder="Leave empty for ALL unlocked workers...", label_visibility="collapsed")
+                    with sm_c2:
+                        bulk_action = st.selectbox("Quick Action", ["Present — Punch", "Present — Non-Punch", "Half Day (HD) — Punch", "Half Day (HD) — Non-Punch", "Paid Leave (L)", "Absent (A)", "Week Off (WO)"], label_visibility="collapsed")
+                    with sm_c3:
+                        if st.button("Apply to Selected", type="primary", use_container_width=True):
+                            target_wids = [worker_map[l] for l in chosen_labels] if chosen_labels else list(worker_map.values())
+                            for wid in target_wids:
+                                if wo_lookup_map.get(wid, False) and not admin_unlock_wo:
+                                    continue
+                                if wid in st.session_state[cache_key]:
+                                    if bulk_action == "Present — Punch":
+                                        st.session_state[cache_key][wid].update({"att": "P", "loc": "Punch"})
+                                    elif bulk_action == "Present — Non-Punch":
+                                        st.session_state[cache_key][wid].update({"att": "P", "loc": "Non-Punch"})
+                                    elif bulk_action == "Half Day (HD) — Punch":
+                                        st.session_state[cache_key][wid].update({"att": "HD", "loc": "Punch"})
+                                    elif bulk_action == "Half Day (HD) — Non-Punch":
+                                        st.session_state[cache_key][wid].update({"att": "HD", "loc": "Non-Punch"})
+                                    elif bulk_action == "Paid Leave (L)":
+                                        st.session_state[cache_key][wid]["att"] = "L"
+                                    elif bulk_action == "Absent (A)":
+                                        st.session_state[cache_key][wid]["att"] = "A"
+                                    elif bulk_action == "Week Off (WO)":
+                                        st.session_state[cache_key][wid]["att"] = "WO"
+                            st.rerun()
+
+            grid_cols = st.columns(2, gap="medium")
+            att_options_list = ["P", "HD", "L", "A", "WO"]
+
+            for idx, (_, w_row) in enumerate(active_workers.iterrows()):
+                col_target = grid_cols[idx % 2]
+                wid = str(w_row["Worker_ID"])
+                wname, wdiv = str(w_row["Full_Name"]), str(w_row["Division"])
+                wfather = str(w_row.get("Father_Husband_Name", "")).strip()
+                wrole, wskill = str(w_row["Designation"]), str(w_row.get("Skill_Category", ""))
+                w_wo_day = normalize_week_off(w_row.get("Week_Off_Day", "Sunday"))
+                is_wo_locked = (w_wo_day == selected_weekday_name) and (not admin_unlock_wo)
+                card_disabled = supervisor_locked_out or is_wo_locked
+
+                cur_state = st.session_state[cache_key].get(wid, {})
+                if is_wo_locked and cur_state.get("att") not in ["WO"]:
+                    has_saved_working = False
+                    if not day_records.empty and "Worker_ID" in day_records.columns:
+                        prev_r = day_records[day_records["Worker_ID"].astype(str) == wid]
+                        if not prev_r.empty and str(prev_r.iloc[0].get("Attendance")) in ["P", "HD"]:
+                            has_saved_working = True
+                    if not has_saved_working:
+                        cur_state["att"] = "WO"
+                        cur_state["ot"] = 0.0
+
+                cur_att_val = cur_state.get("att", "P") if cur_state.get("att", "P") in att_options_list else "P"
+                cur_loc_norm = normalize_duty_type(cur_state.get("loc", "Punch"))
+
+                with col_target:
+                    with st.container(border=True):
+                        lock_tag = f"  •  <span style='color:#dc2626; font-size:0.74rem; font-weight:600;'>🔒 Weekly Off ({w_wo_day})</span>" if is_wo_locked else ""
+                        f_sub = f" (S/o W/o {wfather})" if wfather else ""
+                        st.markdown(f"**{wname}**{f_sub} (`{wid}`) • <span style='font-size: 0.78rem; color: #4f46e5; font-weight: 500;'>{wdiv}</span>{lock_tag}", unsafe_allow_html=True)
+                        st.caption(f"{wrole} ({wskill}) • Assigned Off: {w_wo_day}")
+
+                        r_c1, r_c2, r_c3 = st.columns([1.1, 1.3, 1.0])
+                        with r_c1:
+                            cur_state["att"] = st.selectbox("Status", att_options_list, index=att_options_list.index(cur_att_val), disabled=card_disabled, key=f"att_s_{wid}")
+                        with r_c2:
+                            cur_state["loc"] = st.selectbox("Punch Type", ["Punch", "Non-Punch"], index=["Punch", "Non-Punch"].index(cur_loc_norm), disabled=card_disabled, key=f"loc_s_{wid}")
+                        with r_c3:
+                            cur_state["ot"] = st.number_input("OT (Hrs)", min_value=0.0, max_value=16.0, step=0.5, value=float(cur_state.get("ot", 0.0)), disabled=card_disabled, key=f"ot_s_{wid}")
+                st.session_state[cache_key][wid] = cur_state
+
+            if not supervisor_locked_out:
+                if st.button("Save Daily Muster Roll", type="primary", use_container_width=True):
+                    marked_rows = []
+                    p_tot, hd_tot, l_tot, a_tot, wo_tot = 0, 0, 0, 0, 0
+                    for _, w_row in active_workers.iterrows():
+                        wid = str(w_row["Worker_ID"])
+                        s_data = st.session_state[cache_key].get(wid, {})
+                        att_v = s_data.get("att", "P")
+                        if att_v == "P": p_tot += 1
+                        elif att_v == "HD": hd_tot += 1
+                        elif att_v == "L": l_tot += 1
+                        elif att_v == "A": a_tot += 1
+                        elif att_v == "WO": wo_tot += 1
+
+                        marked_rows.append({
+                            "Date": muster_date_str, "Worker_ID": wid, "Worker_Name": str(w_row["Full_Name"]),
+                            "Division": str(w_row["Division"]), "Attendance": att_v, "OT_Hours": s_data.get("ot", 0.0),
+                            "Duty_Location": normalize_duty_type(s_data.get("loc", "Punch")),
+                            "Advance_Amount": 0.0, "Payment_Mode": "Cash", "Supervisor": current_user,
+                            "Remarks": "Admin WO Approved" if (normalize_week_off(w_row.get("Week_Off_Day", "Sunday")) == selected_weekday_name and att_v in ["P", "HD"]) else ""
+                        })
+
+                    all_m = load_fn("muster_roll")
+                    if not all_m.empty and "Date" in all_m.columns and "Worker_ID" in all_m.columns:
+                        w_ids = [r["Worker_ID"] for r in marked_rows]
+                        all_m = all_m[~((all_m["Date"].astype(str) == muster_date_str) & (all_m["Worker_ID"].astype(str).isin(w_ids)))]
+
+                    updated_m = pd.concat([all_m, pd.DataFrame(marked_rows)], ignore_index=True)
+                    if save_fn("muster_roll", updated_m[MUSTER_ROLL_COLS]):
+                        act_lbl = "ADMIN_UPDATE" if is_date_already_logged else "NEW_SUBMISSION"
+                        sum_txt = f"{sel_division}: P={p_tot}, HD={hd_tot}, L={l_tot}, A={a_tot}, WO={wo_tot}"
+                        log_attendance_activity(load_fn, save_fn, muster_date_str, f"{user_display_name} ({current_user})", act_lbl, sum_txt)
+                        st.success(f"Daily Muster Roll for {muster_date_str} saved!")
                         st.rerun()
 
-        grid_cols = st.columns(2, gap="medium")
-        att_options_list = ["P", "HD", "L", "A", "WO"]
+            if is_admin:
+                with st.expander("📜 Attendance Submission Audit Log (Last 90 Days • Auto-Purged)", expanded=False):
+                    aud_log_df = load_fn("attendance_audit_log")
+                    if aud_log_df.empty or "Timestamp" not in aud_log_df.columns:
+                        st.info("No attendance audit logs recorded yet.")
+                    else:
+                        st.dataframe(aud_log_df.iloc[::-1][["Timestamp", "Attendance_Date", "Logged_By_User", "Action_Type", "Summary"]], use_container_width=True, hide_index=True)
 
-        for idx, (_, w_row) in enumerate(active_workers.iterrows()):
-            col_target = grid_cols[idx % 2]
-            wid = str(w_row["Worker_ID"])
-            wname, wdiv = str(w_row["Full_Name"]), str(w_row["Division"])
-            wfather = str(w_row.get("Father_Husband_Name", "")).strip()
-            wrole, wskill = str(w_row["Designation"]), str(w_row.get("Skill_Category", ""))
-            w_wo_day = normalize_week_off(w_row.get("Week_Off_Day", "Sunday"))
-            is_wo_locked = (w_wo_day == selected_weekday_name) and (not admin_unlock_wo)
-            card_disabled = supervisor_locked_out or is_wo_locked
+        # --- TAB 2: WORKER-WISE FULL MONTH CALENDAR ---
+        with tab_worker_month:
+            st.markdown("###### 🗓️ Single Worker Full-Month Attendance Calendar (Day 1 to 30/31)")
+            st.caption("Select an employee and month to view, fill, or edit their entire month's attendance and OT in one table.")
 
-            cur_state = st.session_state[cache_key].get(wid, {})
-            if is_wo_locked and cur_state.get("att") not in ["WO"]:
-                has_saved_working = False
-                if not day_records.empty and "Worker_ID" in day_records.columns:
-                    prev_r = day_records[day_records["Worker_ID"].astype(str) == wid]
-                    if not prev_r.empty and str(prev_r.iloc[0].get("Attendance")) in ["P", "HD"]:
-                        has_saved_working = True
-                if not has_saved_working:
-                    cur_state["att"] = "WO"
-                    cur_state["ot"] = 0.0
+            wm_c1, wm_c2, wm_c3 = st.columns([1.8, 1.0, 1.1])
+            worker_cal_map = {
+                f"{r['Worker_ID']} — {r['Full_Name']} ({r['Division']})": r
+                for _, r in active_workers_all.iterrows()
+            }
+            if not worker_cal_map:
+                st.info("No active employees available.")
+            else:
+                with wm_c1:
+                    sel_cal_w_lbl = st.selectbox("Select Employee", list(worker_cal_map.keys()), key="wm_cal_emp_sel")
+                with wm_c2:
+                    wm_year = st.selectbox("Year", [2025, 2026, 2027], index=1, key="wm_cal_yr")
+                with wm_c3:
+                    wm_month = st.selectbox("Month", list(calendar.month_name)[1:], index=datetime.date.today().month - 1, key="wm_cal_mo")
 
-            cur_att_val = cur_state.get("att", "P") if cur_state.get("att", "P") in att_options_list else "P"
-            cur_loc_norm = normalize_duty_type(cur_state.get("loc", "Punch"))
+                sel_w_row = worker_cal_map[sel_cal_w_lbl]
+                cal_wid = str(sel_w_row["Worker_ID"])
+                cal_wname = str(sel_w_row["Full_Name"])
+                cal_wdiv = str(sel_w_row["Division"])
+                cal_wo_day = normalize_week_off(sel_w_row.get("Week_Off_Day", "Sunday"))
 
-            with col_target:
-                with st.container(border=True):
-                    lock_tag = f"  •  <span style='color:#dc2626; font-size:0.74rem; font-weight:600;'>🔒 Weekly Off ({w_wo_day})</span>" if is_wo_locked else ""
-                    f_sub = f" (S/o W/o {wfather})" if wfather else ""
-                    st.markdown(f"**{wname}**{f_sub} (`{wid}`) • <span style='font-size: 0.78rem; color: #4f46e5; font-weight: 500;'>{wdiv}</span>{lock_tag}", unsafe_allow_html=True)
-                    st.caption(f"{wrole} ({wskill}) • Assigned Off: {w_wo_day}")
+                wm_m_num = list(calendar.month_name).index(wm_month)
+                wm_ym = f"{wm_year}-{wm_m_num:02d}"
+                wm_days = calendar.monthrange(wm_year, wm_m_num)[1]
 
-                    r_c1, r_c2, r_c3 = st.columns([1.1, 1.3, 1.0])
-                    with r_c1:
-                        cur_state["att"] = st.selectbox("Status", att_options_list, index=att_options_list.index(cur_att_val), disabled=card_disabled, key=f"att_s_{wid}")
-                    with r_c2:
-                        cur_state["loc"] = st.selectbox("Punch Type", ["Punch", "Non-Punch"], index=["Punch", "Non-Punch"].index(cur_loc_norm), disabled=card_disabled, key=f"loc_s_{wid}")
-                    with r_c3:
-                        cur_state["ot"] = st.number_input("OT (Hrs)", min_value=0.0, max_value=16.0, step=0.5, value=float(cur_state.get("ot", 0.0)), disabled=card_disabled, key=f"ot_s_{wid}")
-            st.session_state[cache_key][wid] = cur_state
+                existing_wm = pd.DataFrame()
+                if not muster_df.empty and "Worker_ID" in muster_df.columns and "Date" in muster_df.columns:
+                    existing_wm = muster_df[
+                        (muster_df["Worker_ID"].astype(str) == cal_wid) &
+                        (muster_df["Date"].astype(str).str.startswith(wm_ym))
+                    ].copy()
 
-        if not supervisor_locked_out:
-            if st.button("Save Daily Muster Roll", type="primary", use_container_width=True):
-                marked_rows = []
-                p_tot, hd_tot, l_tot, a_tot, wo_tot = 0, 0, 0, 0, 0
-                for _, w_row in active_workers.iterrows():
-                    wid = str(w_row["Worker_ID"])
-                    s_data = st.session_state[cache_key].get(wid, {})
-                    att_v = s_data.get("att", "P")
-                    if att_v == "P": p_tot += 1
-                    elif att_v == "HD": hd_tot += 1
-                    elif att_v == "L": l_tot += 1
-                    elif att_v == "A": a_tot += 1
-                    elif att_v == "WO": wo_tot += 1
+                existing_by_dt = {}
+                for _, er in existing_wm.iterrows():
+                    existing_by_dt[str(er["Date"])] = er
 
-                    marked_rows.append({
-                        "Date": muster_date_str, "Worker_ID": wid, "Worker_Name": str(w_row["Full_Name"]),
-                        "Division": str(w_row["Division"]), "Attendance": att_v, "OT_Hours": s_data.get("ot", 0.0),
-                        "Duty_Location": normalize_duty_type(s_data.get("loc", "Punch")),
-                        "Advance_Amount": 0.0, "Payment_Mode": "Cash", "Supervisor": current_user,
-                        "Remarks": "Admin WO Approved" if (normalize_week_off(w_row.get("Week_Off_Day", "Sunday")) == selected_weekday_name and att_v in ["P", "HD"]) else ""
+                has_existing_month_logs = len(existing_by_dt) > 0
+                can_edit_wm = is_admin or (not has_existing_month_logs)
+
+                if has_existing_month_logs and not is_admin:
+                    st.warning("🔒 Existing attendance entries for this worker/month are locked for Supervisors. Contact Admin for edits.")
+
+                cal_rows = []
+                for d_i in range(1, wm_days + 1):
+                    dt_obj = datetime.date(wm_year, wm_m_num, d_i)
+                    dt_str = dt_obj.strftime("%Y-%m-%d")
+                    wday_str = dt_obj.strftime("%A")
+                    if dt_str in existing_by_dt:
+                        rec0 = existing_by_dt[dt_str]
+                        att_d = str(rec0.get("Attendance", "P"))
+                        loc_d = normalize_duty_type(rec0.get("Duty_Location", "Punch"))
+                        ot_d = float(pd.to_numeric(rec0.get("OT_Hours", 0.0), errors="coerce") or 0.0)
+                        rem_d = str(rec0.get("Remarks", ""))
+                    else:
+                        att_d = "WO" if (wday_str == cal_wo_day) else "P"
+                        loc_d = "Punch"
+                        ot_d = 0.0
+                        rem_d = ""
+                    cal_rows.append({
+                        "Date": dt_str,
+                        "Day": wday_str[:3],
+                        "Attendance": att_d,
+                        "Punch_Type": loc_d,
+                        "OT_Hours": ot_d,
+                        "Remarks": rem_d
                     })
 
-                all_m = load_fn("muster_roll")
-                if not all_m.empty and "Date" in all_m.columns and "Worker_ID" in all_m.columns:
-                    w_ids = [r["Worker_ID"] for r in marked_rows]
-                    all_m = all_m[~((all_m["Date"].astype(str) == muster_date_str) & (all_m["Worker_ID"].astype(str).isin(w_ids)))]
+                cal_df = pd.DataFrame(cal_rows)
+                edited_cal_df = st.data_editor(
+                    cal_df,
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=["Date", "Day"] if can_edit_wm else True,
+                    column_config={
+                        "Attendance": st.column_config.SelectboxColumn("Status", options=["P", "HD", "L", "A", "WO"], required=True),
+                        "Punch_Type": st.column_config.SelectboxColumn("Punch Type", options=["Punch", "Non-Punch"], required=True),
+                        "OT_Hours": st.column_config.NumberColumn("OT (Hrs)", min_value=0.0, max_value=16.0, step=0.5),
+                        "Remarks": st.column_config.TextColumn("Remarks")
+                    },
+                    key=f"wm_cal_editor_{cal_wid}_{wm_ym}"
+                )
 
-                updated_m = pd.concat([all_m, pd.DataFrame(marked_rows)], ignore_index=True)
-                if save_fn("muster_roll", updated_m[MUSTER_ROLL_COLS]):
-                    act_lbl = "ADMIN_UPDATE" if is_date_already_logged else "NEW_SUBMISSION"
-                    sum_txt = f"{sel_division}: P={p_tot}, HD={hd_tot}, L={l_tot}, A={a_tot}, WO={wo_tot}"
-                    log_attendance_activity(load_fn, save_fn, muster_date_str, f"{user_display_name} ({current_user})", act_lbl, sum_txt)
-                    st.success(f"Daily Muster Roll for {muster_date_str} saved!")
-                    st.rerun()
+                if can_edit_wm:
+                    if st.button(f"💾 Save Full Month Attendance for {cal_wname} ({wm_month} {wm_year})", type="primary", use_container_width=True, key=f"save_wm_cal_{cal_wid}_{wm_ym}"):
+                        new_month_recs = []
+                        for _, cr in edited_cal_df.iterrows():
+                            new_month_recs.append({
+                                "Date": str(cr["Date"]),
+                                "Worker_ID": cal_wid,
+                                "Worker_Name": cal_wname,
+                                "Division": cal_wdiv,
+                                "Attendance": str(cr["Attendance"]),
+                                "OT_Hours": float(cr["OT_Hours"] or 0.0),
+                                "Duty_Location": normalize_duty_type(cr["Punch_Type"]),
+                                "Advance_Amount": 0.0,
+                                "Payment_Mode": "Cash",
+                                "Supervisor": current_user,
+                                "Remarks": str(cr["Remarks"] or "")
+                            })
 
-        if is_admin:
-            with st.expander("📜 Attendance Submission Audit Log (Last 90 Days • Auto-Purged)", expanded=False):
-                aud_log_df = load_fn("attendance_audit_log")
-                if aud_log_df.empty or "Timestamp" not in aud_log_df.columns:
-                    st.info("No attendance audit logs recorded yet.")
-                else:
-                    st.dataframe(aud_log_df.iloc[::-1][["Timestamp", "Attendance_Date", "Logged_By_User", "Action_Type", "Summary"]], use_container_width=True, hide_index=True)
+                        all_m = load_fn("muster_roll")
+                        if not all_m.empty and "Date" in all_m.columns and "Worker_ID" in all_m.columns:
+                            all_m = all_m[~((all_m["Worker_ID"].astype(str) == cal_wid) & (all_m["Date"].astype(str).str.startswith(wm_ym)))]
+                        updated_m = pd.concat([all_m, pd.DataFrame(new_month_recs)], ignore_index=True)
+                        if save_fn("muster_roll", updated_m[MUSTER_ROLL_COLS]):
+                            log_attendance_activity(load_fn, save_fn, wm_ym, f"{user_display_name} ({current_user})", "WORKER_FULL_MONTH", f"Saved {wm_days} days for {cal_wname} ({cal_wid})")
+                            for k in list(st.session_state.keys()):
+                                if str(k).startswith("att_state_"):
+                                    del st.session_state[k]
+                            st.success(f"Saved full month ({wm_month} {wm_year}) attendance for {cal_wname}!")
+                            st.rerun()
 
-    # 5. MONTHLY ATTENDANCE MATRIX
+        # --- TAB 3: BULK MONTHLY EXCEL TEMPLATE & UPLOAD ---
+        with tab_bulk_month:
+            st.markdown("###### 📥 Bulk Monthly Attendance Excel Register (All Workers)")
+            st.caption("Download a pre-filled monthly Excel sheet for all active employees (`P`, `HD`, `L`, `A`, `WO`), edit offline in Excel, and upload back.")
+
+            bm_c1, bm_c2, bm_c3 = st.columns([1.0, 1.2, 1.3])
+            with bm_c1:
+                bm_year = st.selectbox("Year", [2025, 2026, 2027], index=1, key="bm_xl_yr")
+            with bm_c2:
+                bm_month = st.selectbox("Month", list(calendar.month_name)[1:], index=datetime.date.today().month - 1, key="bm_xl_mo")
+            with bm_c3:
+                bm_div = st.selectbox("Department / Division", m_div_opts, disabled=(len(m_div_opts) == 1), key="bm_xl_dv")
+
+            bm_m_num = list(calendar.month_name).index(bm_month)
+            bm_ym = f"{bm_year}-{bm_m_num:02d}"
+            bm_days = calendar.monthrange(bm_year, bm_m_num)[1]
+
+            bm_workers = active_workers_all.copy()
+            if bm_div not in ["All Divisions", "All Assigned Departments"]:
+                bm_workers = bm_workers[bm_workers["Division"].astype(str).str.strip() == bm_div]
+
+            tpl_rows = []
+            for _, wr in bm_workers.iterrows():
+                wid = str(wr["Worker_ID"])
+                w_wo = normalize_week_off(wr.get("Week_Off_Day", "Sunday"))
+                w_existing = muster_df[(muster_df["Worker_ID"].astype(str) == wid) & (muster_df["Date"].astype(str).str.startswith(bm_ym))] if (not muster_df.empty and "Worker_ID" in muster_df.columns) else pd.DataFrame()
+                day_ex_map = {int(str(r["Date"]).split("-")[2]): str(r["Attendance"]) for _, r in w_existing.iterrows() if len(str(r["Date"]).split("-")) == 3}
+                def_loc_xl = normalize_duty_type(w_existing.iloc[0].get("Duty_Location", "Punch")) if not w_existing.empty else "Punch"
+
+                r_dict = {
+                    "Worker_ID": wid,
+                    "Full_Name": str(wr["Full_Name"]),
+                    "Division": str(wr["Division"]),
+                    "Punch_Type": def_loc_xl
+                }
+                for d_i in range(1, bm_days + 1):
+                    if d_i in day_ex_map:
+                        r_dict[f"{d_i:02d}"] = day_ex_map[d_i]
+                    else:
+                        wday_n = datetime.date(bm_year, bm_m_num, d_i).strftime("%A")
+                        r_dict[f"{d_i:02d}"] = "WO" if (wday_n == w_wo) else "P"
+                tpl_rows.append(r_dict)
+
+            if tpl_rows:
+                tpl_bytes, tpl_ext = export_df_to_excel_bytes(pd.DataFrame(tpl_rows), sheet_name=f"Attendance_{bm_ym}")
+                tpl_mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" if tpl_ext == "xlsx" else "text/csv"
+                st.download_button(
+                    label=f"📥 Download {bm_month} {bm_year} Monthly Attendance Sheet ({len(tpl_rows)} Workers • .{tpl_ext})",
+                    data=tpl_bytes,
+                    file_name=f"M_s_INDU_SAO_Monthly_Attendance_{bm_ym}.{tpl_ext}",
+                    mime=tpl_mime,
+                    type="secondary"
+                )
+
+            st.markdown("---")
+            up_att_xl = st.file_uploader("Upload Completed Monthly Attendance Sheet (XLSX / CSV)", type=["xlsx", "csv"], key="bm_xl_uploader")
+            if up_att_xl:
+                up_df = pd.read_csv(up_att_xl, dtype=str) if up_att_xl.name.lower().endswith(".csv") else pd.ExcelFile(up_att_xl).parse(0, dtype=str)
+                up_df.columns = [str(c).strip() for c in up_df.columns]
+                st.dataframe(up_df.head(8), use_container_width=True, hide_index=True)
+
+                if st.button(f"🚀 Import & Save {bm_month} {bm_year} Monthly Attendance", type="primary", use_container_width=True, key="btn_commit_bm_xl"):
+                    w_lookup_bm = {str(r["Worker_ID"]).strip(): r for _, r in active_workers_all.iterrows()}
+                    imported_recs = []
+                    target_wids_bm = set()
+
+                    for _, ur in up_df.iterrows():
+                        wid_u = clean_excel_cell(ur.get("Worker_ID", "")).upper()
+                        if not wid_u or wid_u not in w_lookup_bm:
+                            continue
+                        w_info = w_lookup_bm[wid_u]
+                        target_wids_bm.add(wid_u)
+                        p_type_u = normalize_duty_type(ur.get("Punch_Type", "Punch"))
+
+                        for d_i in range(1, bm_days + 1):
+                            col_k = f"{d_i:02d}" if f"{d_i:02d}" in up_df.columns else (str(d_i) if str(d_i) in up_df.columns else None)
+                            if not col_k:
+                                continue
+                            att_code = clean_excel_cell(ur.get(col_k, "")).upper()
+                            if att_code not in ["P", "HD", "L", "A", "WO"]:
+                                continue
+                            dt_s = f"{bm_ym}-{d_i:02d}"
+                            imported_recs.append({
+                                "Date": dt_s,
+                                "Worker_ID": wid_u,
+                                "Worker_Name": str(w_info["Full_Name"]),
+                                "Division": str(w_info["Division"]),
+                                "Attendance": att_code,
+                                "OT_Hours": 0.0,
+                                "Duty_Location": p_type_u,
+                                "Advance_Amount": 0.0,
+                                "Payment_Mode": "Cash",
+                                "Supervisor": current_user,
+                                "Remarks": "Bulk Monthly Excel Upload"
+                            })
+
+                    if imported_recs:
+                        all_m = load_fn("muster_roll")
+                        if not all_m.empty and "Date" in all_m.columns and "Worker_ID" in all_m.columns:
+                            all_m = all_m[~((all_m["Worker_ID"].astype(str).isin(target_wids_bm)) & (all_m["Date"].astype(str).str.startswith(bm_ym)))]
+                        updated_m = pd.concat([all_m, pd.DataFrame(imported_recs)], ignore_index=True)
+                        if save_fn("muster_roll", updated_m[MUSTER_ROLL_COLS]):
+                            log_attendance_activity(load_fn, save_fn, bm_ym, f"{user_display_name} ({current_user})", "BULK_MONTH_EXCEL", f"Imported {len(target_wids_bm)} workers for {bm_ym}")
+                            for k in list(st.session_state.keys()):
+                                if str(k).startswith("att_state_"):
+                                    del st.session_state[k]
+                            st.success(f"Imported attendance for **{len(target_wids_bm)} workers** ({bm_month} {bm_year})!")
+                            st.rerun()
+                    else:
+                        st.error("No matching active Worker_IDs or valid attendance codes (P, HD, L, A, WO) found in uploaded file.")
+
+    # 5. MONTHLY ATTENDANCE MATRIX (ADMIN EDITABLE DROPDOWNS)
     elif current_view == "Monthly Attendance Matrix":
         st.markdown("#### Monthly Attendance Matrix (Excel Register)")
         w_master = filter_workers_by_allowed_division(load_fn("worker_master"), allowed_division if is_div_restricted else "All Divisions")
@@ -2653,13 +2925,21 @@ def render_attendance_module(
         else:
             mat_div_opts = ["All Assigned Departments" if is_div_restricted else "All Divisions"] + avail_mat_divs
 
-        mc1, mc2, mc3 = st.columns([1.0, 1.2, 1.3])
+        mc1, mc2, mc3, mc4 = st.columns([0.9, 1.1, 1.3, 1.2])
         with mc1:
             mat_year = st.selectbox("Year", [2025, 2026, 2027], index=1, key="mat_yr")
         with mc2:
             mat_month = st.selectbox("Month", list(calendar.month_name)[1:], index=datetime.date.today().month - 1, key="mat_mo")
         with mc3:
             mat_div = st.selectbox("Department / Division", mat_div_opts, disabled=(len(mat_div_opts) == 1), key="mat_dv")
+        with mc4:
+            default_new_punch_type = st.selectbox(
+                "New Cell Punch Type",
+                ["Punch", "Non-Punch"],
+                disabled=(not is_admin),
+                help="Applied only when marking a previously blank cell in the Matrix.",
+                key="mat_default_punch_type"
+            )
 
         m_num = list(calendar.month_name).index(mat_month)
         ym_str = f"{mat_year}-{m_num:02d}"
@@ -2679,6 +2959,7 @@ def render_attendance_module(
             st.warning(f"No employee has any Present ('P', 'HD', or 'L') days in {mat_month} {mat_year}.")
             return
 
+        existing_cell_meta = {}
         matrix_rows = []
         for wid in sorted(present_wids):
             w_logs = m_sub[m_sub["Worker_ID"].astype(str) == wid]
@@ -2693,8 +2974,28 @@ def render_attendance_module(
                     w_desig = str(wm_hit.iloc[0].get("Designation", ""))
                     w_skill_v = str(wm_hit.iloc[0].get("Skill_Category", ""))
 
-            row_dict = {"Worker ID": wid, "Employee Name": w_name, "Father/Husband": w_fath_v, "Category": w_skill_v, "Designation": w_desig, "Department": w_div_val}
-            day_map = {int(str(lr["Date"]).split("-")[2]): str(lr["Attendance"]) for _, lr in w_logs.iterrows() if len(str(lr["Date"]).split("-")) == 3}
+            row_dict = {
+                "Worker ID": wid,
+                "Employee Name": w_name,
+                "Father/Husband": w_fath_v,
+                "Category": w_skill_v,
+                "Designation": w_desig,
+                "Department": w_div_val
+            }
+            day_map = {}
+            for _, lr in w_logs.iterrows():
+                parts_d = str(lr["Date"]).split("-")
+                if len(parts_d) == 3:
+                    d_int = int(parts_d[2])
+                    att_s = str(lr["Attendance"]).strip()
+                    day_map[d_int] = att_s
+                    existing_cell_meta[(wid, d_int)] = {
+                        "att": att_s,
+                        "loc": normalize_duty_type(lr.get("Duty_Location", default_new_punch_type)),
+                        "ot": float(pd.to_numeric(lr.get("OT_Hours", 0.0), errors="coerce") or 0.0),
+                        "rem": str(lr.get("Remarks", ""))
+                    }
+
             for d_i in range(1, days_cnt + 1):
                 row_dict[f"{d_i:02d}"] = day_map.get(d_i, "")
 
@@ -2707,16 +3008,130 @@ def render_attendance_module(
             row_dict["Non-Punch Days"] = non_punch_p
             row_dict["Paid Leave"] = paid_l
             row_dict["Total Days"] = punch_p + non_punch_p + paid_l
-            row_dict["OT Hrs"] = tot_ot
+            row_dict["OT Hrs"] = float(tot_ot)
             matrix_rows.append(row_dict)
 
         matrix_df = pd.DataFrame(matrix_rows)
-        st.dataframe(matrix_df, use_container_width=True, hide_index=True)
-        st.download_button(
-            label=f"📥 Export {mat_month} {mat_year} Attendance Register (CSV)",
-            data=matrix_df.to_csv(index=False).encode("utf-8"),
-            file_name=f"M_s_INDU_SAO_Attendance_Matrix_{ym_str}.csv", mime="text/csv", type="primary"
-        )
+
+        if is_admin:
+            st.caption("✏️ **Admin Direct Edit Mode:** Click any date cell (`01`–`31`) to change attendance status (`P`, `HD`, `L`, `A`, `WO`, or blank) or adjust `OT Hrs`, then click **Save Matrix Changes**.")
+            day_col_names = [f"{d_i:02d}" for d_i in range(1, days_cnt + 1)]
+            read_only_cols = ["Worker ID", "Employee Name", "Father/Husband", "Category", "Designation", "Department", "Punch Days", "Non-Punch Days", "Paid Leave", "Total Days"]
+
+            mat_col_cfg = {}
+            for dc in day_col_names:
+                mat_col_cfg[dc] = st.column_config.SelectboxColumn(
+                    dc,
+                    options=["", "P", "HD", "L", "A", "WO"],
+                    width="small"
+                )
+            mat_col_cfg["OT Hrs"] = st.column_config.NumberColumn("OT Hrs", min_value=0.0, max_value=200.0, step=0.5)
+
+            edited_matrix_df = st.data_editor(
+                matrix_df,
+                use_container_width=True,
+                hide_index=True,
+                disabled=read_only_cols,
+                column_config=mat_col_cfg,
+                key=f"editable_matrix_{ym_str}_{mat_div}"
+            )
+
+            m_act1, m_act2 = st.columns([1.2, 1.2])
+            with m_act1:
+                if st.button(f"💾 Save Matrix Changes ({mat_month} {mat_year})", type="primary", use_container_width=True, key=f"btn_save_matrix_{ym_str}_{mat_div}"):
+                    full_m_all = load_fn("muster_roll")
+                    if full_m_all.empty or "Date" not in full_m_all.columns:
+                        full_m_all = pd.DataFrame(columns=MUSTER_ROLL_COLS)
+
+                    edited_wids_set = set(edited_matrix_df["Worker ID"].astype(str).str.strip().tolist())
+                    # Remove existing records for edited workers in this month and rebuild cleanly
+                    full_m_all = full_m_all[
+                        ~(
+                            full_m_all["Worker_ID"].astype(str).str.strip().isin(edited_wids_set) &
+                            full_m_all["Date"].astype(str).str.startswith(ym_str)
+                        )
+                    ].copy()
+
+                    rebuilt_rows = []
+                    changed_cells_cnt = 0
+
+                    for _, er in edited_matrix_df.iterrows():
+                        wid_e = str(er["Worker ID"]).strip()
+                        wname_e = str(er["Employee Name"]).strip()
+                        wdiv_e = str(er["Department"]).strip()
+                        new_ot_total = float(pd.to_numeric(er.get("OT Hrs", 0.0), errors="coerce") or 0.0)
+
+                        active_days_for_ot = []
+                        worker_day_records = []
+
+                        for d_i in range(1, days_cnt + 1):
+                            dc = f"{d_i:02d}"
+                            new_att = clean_excel_cell(er.get(dc, "")).upper()
+                            prev_meta = existing_cell_meta.get((wid_e, d_i))
+
+                            if prev_meta and prev_meta["att"] != new_att:
+                                changed_cells_cnt += 1
+                            elif (not prev_meta) and new_att != "":
+                                changed_cells_cnt += 1
+
+                            if new_att in ["P", "HD", "L", "A", "WO"]:
+                                dt_s = f"{ym_str}-{d_i:02d}"
+                                loc_use = prev_meta["loc"] if prev_meta else default_new_punch_type
+                                ot_use = prev_meta["ot"] if prev_meta else 0.0
+                                rem_use = prev_meta["rem"] if prev_meta else "Matrix Edit"
+                                rec_obj = {
+                                    "Date": dt_s,
+                                    "Worker_ID": wid_e,
+                                    "Worker_Name": wname_e,
+                                    "Division": wdiv_e,
+                                    "Attendance": new_att,
+                                    "OT_Hours": ot_use,
+                                    "Duty_Location": loc_use,
+                                    "Advance_Amount": 0.0,
+                                    "Payment_Mode": "Cash",
+                                    "Supervisor": current_user,
+                                    "Remarks": rem_use
+                                }
+                                worker_day_records.append(rec_obj)
+                                if new_att in ["P", "HD"]:
+                                    active_days_for_ot.append(rec_obj)
+
+                        # Sync OT Hrs if Admin edited the total OT Hrs cell
+                        old_ot_sum = sum(r["OT_Hours"] for r in worker_day_records)
+                        if abs(new_ot_total - old_ot_sum) > 0.01:
+                            changed_cells_cnt += 1
+                            for r in worker_day_records:
+                                r["OT_Hours"] = 0.0
+                            if new_ot_total > 0:
+                                if active_days_for_ot:
+                                    active_days_for_ot[-1]["OT_Hours"] = new_ot_total
+                                elif worker_day_records:
+                                    worker_day_records[-1]["OT_Hours"] = new_ot_total
+
+                        rebuilt_rows.extend(worker_day_records)
+
+                    final_m_save = pd.concat([full_m_all, pd.DataFrame(rebuilt_rows)], ignore_index=True)
+                    if save_fn("muster_roll", final_m_save[MUSTER_ROLL_COLS]):
+                        log_attendance_activity(load_fn, save_fn, ym_str, f"{user_display_name} ({current_user})", "MATRIX_DIRECT_EDIT", f"Updated {changed_cells_cnt} cells in {mat_div}")
+                        for k in list(st.session_state.keys()):
+                            if str(k).startswith("att_state_"):
+                                del st.session_state[k]
+                        st.success(f"Matrix saved! Updated {changed_cells_cnt} cell(s) for {mat_month} {mat_year}.")
+                        st.rerun()
+
+            with m_act2:
+                st.download_button(
+                    label=f"📥 Export {mat_month} {mat_year} Attendance Register (CSV)",
+                    data=edited_matrix_df.to_csv(index=False).encode("utf-8"),
+                    file_name=f"M_s_INDU_SAO_Attendance_Matrix_{ym_str}.csv", mime="text/csv", type="secondary", use_container_width=True
+                )
+        else:
+            st.dataframe(matrix_df, use_container_width=True, hide_index=True)
+            st.download_button(
+                label=f"📥 Export {mat_month} {mat_year} Attendance Register (CSV)",
+                data=matrix_df.to_csv(index=False).encode("utf-8"),
+                file_name=f"M_s_INDU_SAO_Attendance_Matrix_{ym_str}.csv", mime="text/csv", type="primary"
+            )
 
     # 6. PPE, SAFETY GEAR & SITE TOOLS ISSUE REGISTER
     elif current_view == "🦺 PPE & Safety Gear Issue":
@@ -2923,6 +3338,7 @@ def render_attendance_module(
         adv_history = load_fn("worker_advances")
         tata_df = load_fn("tata_form_xvii")
         stat_cfg = get_active_statutory_config(load_fn)
+        fuel_map = get_fuel_allowance_map(load_fn)
 
         active_w_df = w_master[w_master["Status"].astype(str).str.upper() == "ACTIVE"].copy() if not w_master.empty and "Worker_ID" in w_master.columns else pd.DataFrame()
         worker_options = {f"{r['Full_Name']} ({r['Worker_ID']})": (r['Worker_ID'], r['Full_Name'], r['Division']) for _, r in active_w_df.iterrows()} if not active_w_df.empty else {}
@@ -3066,7 +3482,7 @@ def render_attendance_module(
             with st.container(border=True):
                 st.markdown("###### 📊 Worker-Wise Advance & Recovery Balance (Carry-Forward Status)")
                 today_dt = datetime.date.today()
-                payroll_now = compute_monthly_payroll_and_advances(w_master, muster_df, adv_history, tata_df, today_dt.year, today_dt.month, stat_cfg)
+                payroll_now = compute_monthly_payroll_and_advances(w_master, muster_df, adv_history, tata_df, today_dt.year, today_dt.month, stat_cfg, fuel_map)
                 bal_rows = [
                     {
                         "Worker ID": wid, "Name": p["Worker_Name"], "Opening Adv. (₹)": p["Opening_Advance"],
@@ -3086,7 +3502,7 @@ def render_attendance_module(
                 if not disp_adv.empty and "Txn_ID" in disp_adv.columns:
                     st.dataframe(disp_adv.iloc[::-1][["Date", "Worker_Name", "Amount", "Payment_Mode", "Supervisor", "Remarks"]].head(20), use_container_width=True, hide_index=True)
 
-    # 8. MONTHLY WAGES, FORM XVI + DUPLICATE RESOLVER, FORM XVII + DUPLICATE RESOLVER, SLIPS & BANK LETTERS
+    # 8. MONTHLY WAGES, FORM XVI + DUPLICATE RESOLVER, FORM XVII + DUPLICATE RESOLVER, FUEL ALLOWANCE, SLIPS & BANK LETTERS
     elif current_view == "Monthly Wages & Payout Summary":
         st.markdown("#### Monthly Wages, Biometric Audit, Salary Slips & Bank Letters")
         w_master_full = load_fn("worker_master")
@@ -3096,6 +3512,7 @@ def render_attendance_module(
         f16_df = load_fn("tata_form_xvi")
         tata_df = load_fn("tata_form_xvii")
         stat_cfg = get_active_statutory_config(load_fn)
+        fuel_map = get_fuel_allowance_map(load_fn)
 
         epf_cap_disp = f"₹{float(stat_cfg['EPF_WAGE_CEILING']):,.0f}"
         epf_pct_disp = f"{float(stat_cfg['EPF_RATE_PCT']):g}%"
@@ -3116,6 +3533,79 @@ def render_attendance_module(
         def period_matches(val):
             s = str(val).strip().lower()
             return (target_ym in s) or (wage_period_str.lower() in s) or (target_short in s)
+
+        # --- OPTIONAL SELECTION BOX: MONTHLY FIXED FUEL ALLOWANCE (PRO-RATA) ---
+        with st.expander(f"⛽ Monthly Fixed Fuel Allowance Setup ({len(fuel_map)} Employees Configured • Pro-Rata)", expanded=False):
+            st.caption("Select employees who receive a fixed monthly fuel allowance (e.g., ₹1,500 or ₹2,000). Calculated automatically pro-rata based on working days present in the month.")
+            active_w_fuel = w_master[w_master["Status"].astype(str).str.upper() == "ACTIVE"].copy() if not w_master.empty else pd.DataFrame()
+            if not active_w_fuel.empty:
+                fuel_opt_map = {
+                    f"{r['Worker_ID']} — {r['Full_Name']} ({r['Division']})": r
+                    for _, r in active_w_fuel.iterrows()
+                }
+                default_fuel_labels = [
+                    lbl for lbl, r in fuel_opt_map.items() if str(r["Worker_ID"]).strip() in fuel_map
+                ]
+                sel_fuel_labels = st.multiselect(
+                    "Select Employees for Monthly Fuel Allowance",
+                    options=list(fuel_opt_map.keys()),
+                    default=default_fuel_labels,
+                    key="fuel_allw_multiselect"
+                )
+
+                if sel_fuel_labels:
+                    fuel_edit_rows = []
+                    for lbl in sel_fuel_labels:
+                        r = fuel_opt_map[lbl]
+                        wid_f = str(r["Worker_ID"]).strip()
+                        fuel_edit_rows.append({
+                            "Worker_ID": wid_f,
+                            "Worker_Name": str(r["Full_Name"]),
+                            "Division": str(r["Division"]),
+                            "Monthly_Fuel_Allowance": float(fuel_map.get(wid_f, 1500.0))
+                        })
+                    edited_fuel_df = st.data_editor(
+                        pd.DataFrame(fuel_edit_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        disabled=["Worker_ID", "Worker_Name", "Division"] if is_admin else True,
+                        column_config={
+                            "Monthly_Fuel_Allowance": st.column_config.NumberColumn("Monthly Fuel Cap (₹)", min_value=0.0, step=100.0)
+                        },
+                        key="fuel_allw_table_editor"
+                    )
+                else:
+                    edited_fuel_df = pd.DataFrame(columns=["Worker_ID", "Worker_Name", "Division", "Monthly_Fuel_Allowance"])
+
+                if is_admin:
+                    if st.button("💾 Save Fuel Allowance List", type="primary", key="btn_save_fuel_allw_list"):
+                        existing_fuel_df = load_fn("worker_fuel_allowances")
+                        scoped_wids_set = set(active_w_fuel["Worker_ID"].astype(str).str.strip().tolist())
+                        if not existing_fuel_df.empty and "Worker_ID" in existing_fuel_df.columns:
+                            kept_other_divs = existing_fuel_df[~existing_fuel_df["Worker_ID"].astype(str).str.strip().isin(scoped_wids_set)].copy()
+                        else:
+                            kept_other_divs = pd.DataFrame(columns=FUEL_ALLOWANCE_COLS)
+
+                        now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        new_fuel_records = []
+                        for _, fr in edited_fuel_df.iterrows():
+                            amt_f = float(pd.to_numeric(fr.get("Monthly_Fuel_Allowance", 0.0), errors="coerce") or 0.0)
+                            if amt_f > 0:
+                                new_fuel_records.append({
+                                    "Worker_ID": str(fr["Worker_ID"]).strip(),
+                                    "Worker_Name": str(fr["Worker_Name"]).strip(),
+                                    "Division": str(fr["Division"]).strip(),
+                                    "Monthly_Fuel_Allowance": amt_f,
+                                    "Updated_By": current_user,
+                                    "Updated_At": now_ts
+                                })
+
+                        final_fuel_save = pd.concat([kept_other_divs, pd.DataFrame(new_fuel_records)], ignore_index=True)
+                        if final_fuel_save.empty:
+                            final_fuel_save = pd.DataFrame(columns=FUEL_ALLOWANCE_COLS)
+                        if save_fn("worker_fuel_allowances", final_fuel_save[FUEL_ALLOWANCE_COLS]):
+                            st.success(f"Saved Fuel Allowance for {len(new_fuel_records)} employee(s)!")
+                            st.rerun()
 
         f16_month_df = f16_df[f16_df["Wages_Period"].apply(period_matches)].copy() if (not f16_df.empty and "Wages_Period" in f16_df.columns) else pd.DataFrame(columns=TATA_FORM_XVI_COLS)
         is_f16_uploaded_for_month = (not f16_month_df.empty)
@@ -3406,7 +3896,7 @@ def render_attendance_module(
                                 st.success(f"Committed {len(new_records)} records!")
                                 st.rerun()
 
-        payroll_results = compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg)
+        payroll_results = compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg, fuel_map)
         recon_rows = []
         f17_boi_batch, f17_neft_batch = [], []
         np_boi_batch, np_neft_batch = [], []
@@ -3436,6 +3926,7 @@ def render_attendance_module(
                 "Worker ID": wid, "Name": p["Worker_Name"], "Father/Husband": p.get("Father_Husband_Name", ""),
                 "Punch": punch_days, "Non-Punch": p["Non_Punch_Days"],
                 "Leave (L)": p["Paid_Leave_Days"], "Form XVII": f17_days, "Status": status_badge,
+                "Fuel Allw (₹)": p.get("Fuel_Allowance", 0.0),
                 "Form XVII Bank (₹)": f17_net, "Balance Top-Up / Non-Punch Net (₹)": np_net,
                 "Adv. Ded. (₹)": p["Advance_Deducted"], "Carry Fwd Adv (₹)": p["Closing_Carry_Forward"]
             })
