@@ -313,6 +313,40 @@ def generate_tenure_statement(vehicle_no, start_dt, end_dt, raw_logs_df):
     return pd.DataFrame(full_rows)
 
 
+def detect_meter_gap_rows(stmt_df):
+    """
+    Internal audit helper: identifies row indices where METER_START != previous active day's METER_END.
+    Never modifies the data or appears in client PDF/Excel exports.
+    """
+    gap_indices = set()
+    gap_details = []
+    prev_out = None
+    prev_date = None
+
+    for idx, r in stmt_df.iterrows():
+        m_in_raw = str(r.get("METER_START", "")).strip()
+        m_out_raw = str(r.get("METER_END", "")).strip()
+        try:
+            m_in = float(m_in_raw) if m_in_raw not in ["", "-", "nan", "None"] else None
+        except Exception:
+            m_in = None
+        try:
+            m_out = float(m_out_raw) if m_out_raw not in ["", "-", "nan", "None"] else None
+        except Exception:
+            m_out = None
+
+        if m_in is not None and m_in > 0:
+            if prev_out is not None and abs(m_in - prev_out) > 0.01:
+                gap_indices.add(idx)
+                diff_val = round(m_in - prev_out, 2)
+                gap_details.append(f"{r.get('DATE')} (Prev {prev_date}: {prev_out:.1f} → Curr: {m_in:.1f}, Diff: {diff_val:+.1f})")
+        if m_out is not None and m_out > 0:
+            prev_out = m_out
+            prev_date = str(r.get("DATE", ""))
+
+    return gap_indices, gap_details
+
+
 def _extract_equipment_tokens(text_str):
     """Extracts normalized equipment keywords so 'Hywa' never mixes with 'Excavator'."""
     s = re.sub(r"[^A-Z0-9\s]", " ", str(text_str or "").upper())
@@ -335,7 +369,6 @@ def match_do_line_to_vehicles(row, veh_metrics):
     desc = str(row.get("Description", "")).upper()
     do_fam = str(row.get("Equipment_Family", "")).upper().strip()
 
-    # 1. Exact Equipment_Family match if specified and not General
     if do_fam not in ["", "GENERAL", "NAN", "NONE"]:
         exact_matches = [
             (v_name, m) for v_name, m in veh_metrics.items()
@@ -344,7 +377,6 @@ def match_do_line_to_vehicles(row, veh_metrics):
         if exact_matches:
             return exact_matches
 
-    # 2. Full family substring match inside Description
     sub_matches = [
         (v_name, m) for v_name, m in veh_metrics.items()
         if m["family"].upper().strip() in desc and len(m["family"].strip()) > 3
@@ -352,7 +384,6 @@ def match_do_line_to_vehicles(row, veh_metrics):
     if sub_matches:
         return sub_matches
 
-    # 3. Core equipment token overlap (e.g., HYWA matches 'Hywa (12 Tyres)'; EXCAVATOR / 220 matches 'Excavator (220 Class with Breaker)')
     desc_tokens = _extract_equipment_tokens(desc)
     best_score = 0
     best_matches = []
@@ -479,7 +510,7 @@ def apply_do_amendment(existing_master_df, new_extracted_items):
     return df
 
 
-# ----------------- 2. PDF GENERATOR (WRAP-FREE & EXACT WORDS) -----------------
+# ----------------- 2. PDF GENERATOR (WRAP-FREE & ZERO-ACTIVITY FILTERED) -----------------
 def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_amt, veh_statements, veh_fuel_meta, market_diesel_rate, base_shifts=26, hold_notes=[]):
     pdf_buffer = io.BytesIO()
 
@@ -648,22 +679,8 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
     ]))
     elements.append(t_sig)
 
-    # PAGE 2 ONWARDS: VEHICLE STATEMENTS
+    # PAGE 2 ONWARDS: ACTIVE VEHICLES ONLY (Zero-Activity Vehicle Filter)
     for veh, s_df in veh_statements.items():
-        elements.append(PageBreak())
-
-        meta_info = veh_fuel_meta.get(veh, {"type": "KM_BASED", "factor": 0.0, "m_rate": 0.0, "ot_rate": 0.0, "desc": veh, "hold_qty": 0.0})
-        f_type = meta_info.get("type", "KM_BASED")
-        f_factor = float(meta_info.get("factor", 0.0) or 0.0)
-        m_rate = float(meta_info.get("m_rate", 0.0) or 0.0)
-        ot_rate = float(meta_info.get("ot_rate", 0.0) or 0.0)
-        veh_desc = meta_info.get("desc", veh)
-        v_hold_qty = float(meta_info.get("hold_qty", 0.0) or 0.0)
-
-        elements.append(Paragraph("M/S INDU SAO", ParagraphStyle('VPTitle', parent=comp_title, fontSize=11, spaceAfter=1)))
-        elements.append(Paragraph(f"EQUIPMENT DUTY LOG STATEMENT - {veh} [{veh_desc}]", ParagraphStyle('VPHead', parent=abstract_heading, fontSize=9, spaceAfter=2)))
-        elements.append(Paragraph(f"Work Order: <b>{do_no}</b> | RA Bill: <b>{ra_bill_no}</b> | Period: <b>{bill_period}</b>", ParagraphStyle('VPPeriod', parent=sub_meta, spaceAfter=3)))
-
         v_working_shifts = 0.0
         v_ot_hrs = 0.0
         v_meter_run_units = 0.0
@@ -691,6 +708,24 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
                 v_bd_hrs += float(r.get("BREAKDOWN_TIME_HRS", 0) or 0)
             except Exception:
                 pass
+
+        # Skip printing blank statement pages for vehicles with 0 shifts, 0 OT, and 0 run in this period
+        if v_working_shifts <= 0 and v_ot_hrs <= 0 and v_meter_run_units <= 0:
+            continue
+
+        elements.append(PageBreak())
+
+        meta_info = veh_fuel_meta.get(veh, {"type": "KM_BASED", "factor": 0.0, "m_rate": 0.0, "ot_rate": 0.0, "desc": veh, "hold_qty": 0.0})
+        f_type = meta_info.get("type", "KM_BASED")
+        f_factor = float(meta_info.get("factor", 0.0) or 0.0)
+        m_rate = float(meta_info.get("m_rate", 0.0) or 0.0)
+        ot_rate = float(meta_info.get("ot_rate", 0.0) or 0.0)
+        veh_desc = meta_info.get("desc", veh)
+        v_hold_qty = float(meta_info.get("hold_qty", 0.0) or 0.0)
+
+        elements.append(Paragraph("M/S INDU SAO", ParagraphStyle('VPTitle', parent=comp_title, fontSize=11, spaceAfter=1)))
+        elements.append(Paragraph(f"EQUIPMENT DUTY LOG STATEMENT - {veh} [{veh_desc}]", ParagraphStyle('VPHead', parent=abstract_heading, fontSize=9, spaceAfter=2)))
+        elements.append(Paragraph(f"Work Order: <b>{do_no}</b> | RA Bill: <b>{ra_bill_no}</b> | Period: <b>{bill_period}</b>", ParagraphStyle('VPPeriod', parent=sub_meta, spaceAfter=3)))
 
         if f_type == "HOUR_BASED":
             v_litres = round(v_meter_run_units * f_factor, 2)
@@ -744,7 +779,6 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
                 Paragraph(clean_text_cell(row.get("REMARKS", "-")), cell_rem),
             ])
 
-        # Exact 810pt total width with wide Meter In / Meter Out cells so numbers never wrap
         t_stmt = Table(st_data, colWidths=[24, 56, 62, 62, 34, 44, 68, 68, 56, 48, 120, 168])
         t_stmt.setStyle(TableStyle([
             ('BACKGROUND', (0,0), (-1,0), c_navy),
@@ -1227,6 +1261,7 @@ def render_billing_module(current_view, load_fn, save_fn):
             live_do_view = get_live_do_position(df_master_do, df_ledger, chosen_do, target_ra_bill_no=ra_bill_num)
 
             veh_full_statements = {}
+            active_export_statements = {}
             veh_fuel_meta = {}
             veh_metrics = {}
 
@@ -1285,6 +1320,10 @@ def render_billing_module(current_view, load_fn, save_fn):
                     except Exception:
                         pass
 
+                # Zero-activity vehicle filter for PDF/Excel exports
+                if v_shifts > 0 or v_ot > 0 or v_meter_run > 0:
+                    active_export_statements[v] = v_statement
+
                 v_month_qty = round(v_shifts / float(base_billable_shifts), 3)
 
                 if f_type == "HOUR_BASED":
@@ -1321,10 +1360,23 @@ def render_billing_module(current_view, load_fn, save_fn):
                 )
                 st.write(f"Displaying sequential calendar entries ({start_date_input.strftime('%d-%b')} to {end_date_input.strftime('%d-%b-%Y')}) for **{chosen_view_veh}**.")
 
+                raw_stmt_df = veh_full_statements[chosen_view_veh]
+                gap_idx_set, gap_notes = detect_meter_gap_rows(raw_stmt_df)
+
+                if gap_notes:
+                    st.warning(f"🟡 **Internal Audit Check (Highlighted Yellow Below):** Meter reading jump detected on: {' | '.join(gap_notes)}")
+
+                def _highlight_meter_gap_row(row):
+                    if row.name in gap_idx_set:
+                        return ["background-color: #FEF08A; color: #0F172A;"] * len(row)
+                    return [""] * len(row)
+
+                styled_stmt = raw_stmt_df.style.apply(_highlight_meter_gap_row, axis=1)
+
                 can_edit_statement = (not is_bill_already_locked) or authorize_overwrite
 
                 edited_stmt = st.data_editor(
-                    veh_full_statements[chosen_view_veh],
+                    styled_stmt,
                     num_rows="fixed",
                     use_container_width=True,
                     key=f"stmt_edit_{chosen_view_veh}",
@@ -1508,11 +1560,11 @@ def render_billing_module(current_view, load_fn, save_fn):
             buf_xl = io.BytesIO()
             with pd.ExcelWriter(buf_xl, engine="openpyxl") as writer:
                 abs_df.to_excel(writer, sheet_name="Page1_Abstract", index=False)
-                for v, s_df in veh_full_statements.items():
+                for v, s_df in active_export_statements.items():
                     s_df.to_excel(writer, sheet_name=f"Stmt_{v.replace('-', '_')}"[:31], index=False)
             excel_payload = buf_xl.getvalue()
 
-            pdf_payload = generate_bill_pdf_report(ra_bill_num, chosen_do, bill_period, abs_df, total_this_bill, veh_full_statements, veh_fuel_meta, market_diesel_rate, base_shifts=base_billable_shifts, hold_notes=hold_notes)
+            pdf_payload = generate_bill_pdf_report(ra_bill_num, chosen_do, bill_period, abs_df, total_this_bill, active_export_statements, veh_fuel_meta, market_diesel_rate, base_shifts=base_billable_shifts, hold_notes=hold_notes)
 
             @st.dialog("Commercial Audit: Lock RA Bill & Release Download")
             def confirm_lock_and_download_modal(doc_type):
@@ -1644,6 +1696,13 @@ def render_billing_module(current_view, load_fn, save_fn):
 
             for v in assigned_v:
                 v_stmt = generate_tenure_statement(v, start_dt_calc, end_dt_calc, df_logs)
+                # Zero-activity filter for locked bill PDF/Excel exports
+                v_s_chk = pd.to_numeric(v_stmt["NO_OF_SHIFTS"], errors="coerce").fillna(0.0).sum()
+                v_o_chk = pd.to_numeric(v_stmt["OVERTIME_HRS"], errors="coerce").fillna(0.0).sum()
+                v_r_chk = pd.to_numeric(v_stmt["TOTAL_RUNNING_KM"], errors="coerce").fillna(0.0).sum()
+                if v_s_chk <= 0 and v_o_chk <= 0 and v_r_chk <= 0:
+                    continue
+
                 b_stmts[v] = v_stmt
 
                 v_row_m = df_vehs[df_vehs["Vehicle_No"] == v]
