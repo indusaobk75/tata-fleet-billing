@@ -313,15 +313,16 @@ def generate_tenure_statement(vehicle_no, start_dt, end_dt, raw_logs_df):
     return pd.DataFrame(full_rows)
 
 
-def detect_meter_gap_rows(stmt_df):
+def detect_meter_gap_notes(stmt_df):
     """
-    Internal audit helper: identifies row indices where METER_START != previous active day's METER_END.
+    Internal audit helper: returns concise jump notes where METER_START != previous active day's METER_END.
     Never modifies the data or appears in client PDF/Excel exports.
     """
-    gap_indices = set()
+    gap_details = []
     prev_out = None
+    prev_date = None
 
-    for idx, r in stmt_df.iterrows():
+    for _, r in stmt_df.iterrows():
         m_in_raw = str(r.get("METER_START", "")).strip()
         m_out_raw = str(r.get("METER_END", "")).strip()
         try:
@@ -335,11 +336,13 @@ def detect_meter_gap_rows(stmt_df):
 
         if m_in is not None and m_in > 0:
             if prev_out is not None and abs(m_in - prev_out) > 0.01:
-                gap_indices.add(idx)
+                diff_val = round(m_in - prev_out, 2)
+                gap_details.append(f"{r.get('DATE')} (Prev {prev_date}: {prev_out:.1f} → Curr: {m_in:.1f}, Diff: {diff_val:+.1f})")
         if m_out is not None and m_out > 0:
             prev_out = m_out
+            prev_date = str(r.get("DATE", ""))
 
-    return gap_indices
+    return gap_details
 
 
 def _extract_equipment_tokens(text_str):
@@ -1353,42 +1356,19 @@ def render_billing_module(current_view, load_fn, save_fn):
                 )
                 st.write(f"Displaying sequential calendar entries ({start_date_input.strftime('%d-%b')} to {end_date_input.strftime('%d-%b-%Y')}) for **{chosen_view_veh}**.")
 
-                raw_stmt_df = veh_full_statements[chosen_view_veh].copy()
-                gap_idx_set = detect_meter_gap_rows(raw_stmt_df)
+                gap_notes = detect_meter_gap_notes(veh_full_statements[chosen_view_veh])
+                if gap_notes:
+                    st.warning(f"🟡 **Internal Audit Check:** Meter reading jump detected on: {' | '.join(gap_notes)}")
 
                 can_edit_statement = (not is_bill_already_locked) or authorize_overwrite
 
-                if gap_idx_set:
-                    st.warning("🟡 Meter reading jump detected (highlighted yellow below).")
-
-                    def _highlight_meter_gap_row(row):
-                        if row.name in gap_idx_set:
-                            return ["background-color: #FEF08A; color: #0F172A; font-weight: 600;"] * len(row)
-                        return [""] * len(row)
-
-                    # Visual highlighted table (st.dataframe renders full yellow row background reliably)
-                    st.dataframe(
-                        raw_stmt_df.style.apply(_highlight_meter_gap_row, axis=1),
-                        use_container_width=True,
-                        hide_index=True
-                    )
-
-                    with st.expander("✏️ Edit Duty Log Entries", expanded=False):
-                        edited_stmt = st.data_editor(
-                            raw_stmt_df,
-                            num_rows="fixed",
-                            use_container_width=True,
-                            key=f"stmt_edit_{chosen_view_veh}",
-                            disabled=not can_edit_statement,
-                        )
-                else:
-                    edited_stmt = st.data_editor(
-                        raw_stmt_df,
-                        num_rows="fixed",
-                        use_container_width=True,
-                        key=f"stmt_edit_{chosen_view_veh}",
-                        disabled=not can_edit_statement,
-                    )
+                edited_stmt = st.data_editor(
+                    veh_full_statements[chosen_view_veh],
+                    num_rows="fixed",
+                    use_container_width=True,
+                    key=f"stmt_edit_{chosen_view_veh}",
+                    disabled=not can_edit_statement,
+                )
 
                 col_st1, col_st2 = st.columns(2)
                 if col_st1.button(f"🔄 Recalculate & Save Adjustments for {chosen_view_veh}", disabled=not can_edit_statement):
