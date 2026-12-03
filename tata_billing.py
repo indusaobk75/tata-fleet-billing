@@ -68,9 +68,7 @@ def parse_flexible_time(t_val):
     s = str(t_val).strip().upper()
     if not s or s in ["NAN", "NONE", "NULL", "-", "NO WORK", "OFF", "SUNDAY", "BREAKDOWN"]:
         return None
-    # Insert space before AM/PM if missing (e.g., '02:00PM' -> '02:00 PM')
     s = re.sub(r"\s*(AM|PM)$", r" \1", s).strip()
-    # Replace dots with colons (e.g., '08.30 AM' -> '08:30 AM')
     s = s.replace(".", ":")
     for fmt in ("%I:%M %p", "%I:%M:%S %p", "%H:%M:%S", "%H:%M", "%I %p"):
         try:
@@ -159,10 +157,8 @@ def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remar
         gross_work_hours = gross_work
 
         if is_sunday:
-            # Sunday is rest day: full duration minus breakdown is OT (zero lunch deduction)
             ot_hours = round(max(0.0, gross_work_hours - bd_hours_val), 2)
         else:
-            # Normal Shift Window: 08:30 AM to 06:30 PM
             shift_start_std = datetime.datetime.strptime("08:30 AM", "%I:%M %p")
             shift_end_std = datetime.datetime.strptime("06:30 PM", "%I:%M %p")
 
@@ -188,7 +184,6 @@ def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remar
         billable_shift = 0.0
         ot_hours = 0.0
     elif bd_hours_val >= 2.0:
-        # Prevent double-deduction: offset breakdown against extra hours first, then remaining against 9.0h shift
         if raw_extra_ot >= bd_hours_val:
             billable_shift = 1.0
             disp_shift = "1"
@@ -318,23 +313,38 @@ def generate_tenure_statement(vehicle_no, start_dt, end_dt, raw_logs_df):
     return pd.DataFrame(full_rows)
 
 
+def _extract_equipment_tokens(text_str):
+    """Extracts normalized equipment keywords so 'Hywa' never mixes with 'Excavator'."""
+    s = re.sub(r"[^A-Z0-9\s]", " ", str(text_str or "").upper())
+    s = s.replace("TRAILOR", "TRAILER")
+    words = set(s.split())
+    stop_words = {
+        "WITH", "BREAKER", "CAPACITY", "SHIFT", "MONTH", "MONTHS", "HOURS", "HOUR",
+        "OVERTIME", "OT", "HIRING", "CHARGES", "FOR", "AND", "CLASS", "FUEL",
+        "REIMBURSEMENT", "REIMBURESHMENT", "RUNNING", "TYRES", "TYRE", "LITRES",
+        "LITRE", "VEHICLE", "SUPPORT", "GENERAL", "LUMPSUM"
+    }
+    return {w for w in words if len(w) >= 3 and w not in stop_words}
+
+
 def match_do_line_to_vehicles(row, veh_metrics):
     """
-    Accurately matches a DO line item to its equipment units without false positives
-    from generic words like 'WITH', 'BREAKER', '10T', 'CAPACITY', or 'EXCAVATOR'.
+    Accurately matches a DO line item to its equipment units even when DO baseline
+    has Equipment_Family='General' (e.g. 'Fuel Reimburesement for Hywa' vs 'Fuel for excavator 220 Class').
     """
     desc = str(row.get("Description", "")).upper()
     do_fam = str(row.get("Equipment_Family", "")).upper().strip()
 
-    # 1. Exact Equipment_Family match first
-    exact_matches = [
-        (v_name, m) for v_name, m in veh_metrics.items()
-        if m["family"].upper().strip() == do_fam and do_fam not in ["", "GENERAL"]
-    ]
-    if exact_matches:
-        return exact_matches
+    # 1. Exact Equipment_Family match if specified and not General
+    if do_fam not in ["", "GENERAL", "NAN", "NONE"]:
+        exact_matches = [
+            (v_name, m) for v_name, m in veh_metrics.items()
+            if m["family"].upper().strip() == do_fam
+        ]
+        if exact_matches:
+            return exact_matches
 
-    # 2. Substring match on full family name inside description
+    # 2. Full family substring match inside Description
     sub_matches = [
         (v_name, m) for v_name, m in veh_metrics.items()
         if m["family"].upper().strip() in desc and len(m["family"].strip()) > 3
@@ -342,20 +352,22 @@ def match_do_line_to_vehicles(row, veh_metrics):
     if sub_matches:
         return sub_matches
 
-    # 3. Specific keyword match excluding generic filler words
-    stop_words = {"WITH", "BREAKER", "CAPACITY", "SHIFT", "MONTH", "HOURS", "HOUR", "OVERTIME", "HIRING", "CHARGES", "FOR", "AND", "CLASS"}
-    discriminating_matches = []
+    # 3. Core equipment token overlap (e.g., HYWA matches 'Hywa (12 Tyres)'; EXCAVATOR / 220 matches 'Excavator (220 Class with Breaker)')
+    desc_tokens = _extract_equipment_tokens(desc)
+    best_score = 0
+    best_matches = []
     for v_name, m in veh_metrics.items():
-        fam_words = [
-            re.sub(r"[^A-Z0-9]", "", w)
-            for w in m["family"].upper().split()
-        ]
-        fam_words = [w for w in fam_words if len(w) >= 3 and w not in stop_words]
-        if fam_words and all(w in desc for w in fam_words):
-            discriminating_matches.append((v_name, m))
+        fam_tokens = _extract_equipment_tokens(m["family"])
+        overlap = desc_tokens.intersection(fam_tokens)
+        score = len(overlap)
+        if score > best_score:
+            best_score = score
+            best_matches = [(v_name, m)]
+        elif score == best_score and score > 0:
+            best_matches.append((v_name, m))
 
-    if discriminating_matches:
-        return discriminating_matches
+    if best_matches:
+        return best_matches
 
     return [(v_name, m) for v_name, m in veh_metrics.items()]
 
@@ -490,12 +502,12 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
     abstract_heading = ParagraphStyle('AbsHeading', fontName='Helvetica-Bold', fontSize=11, alignment=1, spaceAfter=3, textColor=colors.HexColor("#2D3748"))
     sub_meta = ParagraphStyle('SubMeta', fontName='Helvetica', fontSize=7.5, alignment=1, spaceAfter=5, textColor=colors.HexColor("#4A5568"))
 
-    cell_h = ParagraphStyle('CellH', fontName='Helvetica-Bold', fontSize=7.5, alignment=1, textColor=colors.white, leading=9)
-    cell_d = ParagraphStyle('CellD', fontName='Helvetica', fontSize=7.2, leading=8.5, alignment=1)
-    cell_l = ParagraphStyle('CellL', fontName='Helvetica', fontSize=7.2, leading=8.5, alignment=0)
-    cell_r = ParagraphStyle('CellR', fontName='Helvetica', fontSize=7.2, leading=8.5, alignment=2)
-    cell_bold_r = ParagraphStyle('CellBR', fontName='Helvetica-Bold', fontSize=7.2, leading=8.5, alignment=2)
-    cell_rem = ParagraphStyle('CellRem', fontName='Helvetica', fontSize=7, leading=8, alignment=0)
+    cell_h = ParagraphStyle('CellH', fontName='Helvetica-Bold', fontSize=7.0, alignment=1, textColor=colors.white, leading=8.5)
+    cell_d = ParagraphStyle('CellD', fontName='Helvetica', fontSize=6.7, leading=8.0, alignment=1)
+    cell_l = ParagraphStyle('CellL', fontName='Helvetica', fontSize=6.7, leading=8.0, alignment=0)
+    cell_r = ParagraphStyle('CellR', fontName='Helvetica', fontSize=6.7, leading=8.0, alignment=2)
+    cell_bold_r = ParagraphStyle('CellBR', fontName='Helvetica-Bold', fontSize=6.8, leading=8.2, alignment=2)
+    cell_rem = ParagraphStyle('CellRem', fontName='Helvetica', fontSize=6.5, leading=7.8, alignment=0)
     hold_style = ParagraphStyle('HoldStyle', fontName='Helvetica-Bold', fontSize=7.5, leading=9, textColor=colors.HexColor("#C53030"))
 
     # PAGE 1: CONSOLIDATED ABSTRACT
@@ -533,7 +545,7 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
         sorted_abs_df["srl_sort"] = pd.to_numeric(sorted_abs_df["W.O SrL No"], errors="coerce").fillna(999)
         sorted_abs_df = sorted_abs_df.sort_values(by="srl_sort").drop(columns=["srl_sort"])
 
-    TOTAL_PRINT_WIDTH = 794.0
+    TOTAL_PRINT_WIDTH = 810.0
     raw_headers = ["SL", "Description of Scope", "Unit", "BOQ Rate", "BOQ Qty", "Prev Qty", "Prev Amount (₹)", "This Qty", "This Amount (₹)", "Cumul Qty", "Cumul Amount (₹)"]
 
     str_matrix = [raw_headers]
@@ -560,13 +572,13 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
     weights = []
     for col_idx, m_len in enumerate(max_lens):
         if col_idx == 0:
-            weights.append(max(6.0, m_len * 1.5))
+            weights.append(max(5.5, m_len * 1.4))
         elif col_idx == 1:
-            weights.append(max(20.0, m_len * 0.70))
+            weights.append(max(22.0, m_len * 0.75))
         elif col_idx == 2:
-            weights.append(max(6.5, m_len * 1.1))
+            weights.append(max(7.5, m_len * 1.15))
         else:
-            weights.append(max(9.5, m_len * 1.15))
+            weights.append(max(10.0, m_len * 1.15))
 
     total_weight = sum(weights)
     dynamic_widths = [round((w / total_weight) * TOTAL_PRINT_WIDTH, 1) for w in weights]
@@ -629,7 +641,7 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
             Paragraph("___________________________________<br/><b>Verified & Certified By</b><br/>Engineer-in-Charge (Tata Steel Ltd)", cell_d)
         ]
     ]
-    t_sig = Table(sig_data, colWidths=[260, 274, 260])
+    t_sig = Table(sig_data, colWidths=[265, 280, 265])
     t_sig.setStyle(TableStyle([
         ('ALIGN', (0,0), (-1,-1), 'CENTER'),
         ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
@@ -702,7 +714,7 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
                 Paragraph(col6_text, cell_bold_r),
             ]
         ]
-        t_v_sum = Table(v_summary_data, colWidths=[130, 110, 110, 110, 120, 230])
+        t_v_sum = Table(v_summary_data, colWidths=[175, 105, 95, 95, 115, 225])
         t_v_sum.setStyle(TableStyle([
             ('BOX', (0,0), (-1,-1), 1, c_blue),
             ('BACKGROUND', (0,0), (-1,-1), colors.HexColor("#EBF8FF")),
@@ -732,11 +744,14 @@ def generate_bill_pdf_report(ra_bill_no, do_no, bill_period, abs_df, total_bill_
                 Paragraph(clean_text_cell(row.get("REMARKS", "-")), cell_rem),
             ])
 
-        t_stmt = Table(st_data, colWidths=[26, 56, 63, 63, 34, 44, 58, 58, 54, 48, 110, 196])
+        # Exact 810pt total width with wide Meter In / Meter Out cells so numbers never wrap
+        t_stmt = Table(st_data, colWidths=[24, 56, 62, 62, 34, 44, 68, 68, 56, 48, 120, 168])
         t_stmt.setStyle(TableStyle([
             ('BACKGROUND', (0,0), (-1,0), c_navy),
             ('GRID', (0,0), (-1,-1), 0.4, c_border),
             ('VALIGN', (0,0), (-1,-1), 'MIDDLE'),
+            ('LEFTPADDING', (0,0), (-1,-1), 2.5),
+            ('RIGHTPADDING', (0,0), (-1,-1), 2.5),
             ('TOPPADDING', (0,0), (-1,-1), 1.1),
             ('BOTTOMPADDING', (0,0), (-1,-1), 1.1),
             ('ROWBACKGROUNDS', (0,1), (-1,-1), [colors.white, c_row_alt]),
