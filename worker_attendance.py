@@ -3660,13 +3660,15 @@ def render_attendance_module(
 
                     st.dataframe(parsed_16[["Worker_Name", "Father_Husband_Name", "Punch_Days_Count"]].head(10), use_container_width=True, hide_index=True)
 
-                    if st.button("🔄 Sync Form XVI & Auto-Correct Muster Roll", type="primary", use_container_width=True):
+            if st.button("🔄 Sync Form XVI & Auto-Correct Muster Roll", type="primary", use_container_width=True):
                         full_m_all = load_fn("muster_roll")
                         if not full_m_all.empty and "Duty_Location" in full_m_all.columns:
                             full_m_all["Duty_Location"] = full_m_all["Duty_Location"].apply(normalize_duty_type)
 
                         f16_rows_to_save = []
-                        auto_corrected_cnt = 0
+                        upgraded_to_punch_cnt = 0
+                        downgraded_to_nonpunch_cnt = 0
+                        synced_worker_dates = {}
 
                         for idx16, r16 in parsed_16.iterrows():
                             wn_up = normalize_name_key(r16["Worker_Name"])
@@ -3684,29 +3686,58 @@ def render_attendance_module(
                                 "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                             })
 
-                            if matched_wid and p_dates and not full_m_all.empty:
-                                mask_fix = (
-                                    (full_m_all["Worker_ID"].astype(str) == matched_wid) &
-                                    (full_m_all["Date"].astype(str).isin(p_dates)) &
-                                    (full_m_all["Duty_Location"] == "Non-Punch")
+                            if matched_wid:
+                                synced_worker_dates.setdefault(matched_wid, set()).update(p_dates)
+
+                        if not full_m_all.empty and "Worker_ID" in full_m_all.columns and "Date" in full_m_all.columns:
+                            # 1. Upgrade Non-Punch -> Punch where biometric punch exists in Form XVI
+                            for m_wid, valid_p_dates in synced_worker_dates.items():
+                                if valid_p_dates:
+                                    mask_up = (
+                                        (full_m_all["Worker_ID"].astype(str) == m_wid) &
+                                        (full_m_all["Date"].astype(str).isin(valid_p_dates)) &
+                                        (full_m_all["Duty_Location"] == "Non-Punch")
+                                    )
+                                    up_n = int(mask_up.sum())
+                                    if up_n > 0:
+                                        full_m_all = safe_update_df_rows(
+                                            full_m_all,
+                                            mask_up,
+                                            {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI"}
+                                        )
+                                        upgraded_to_punch_cnt += up_n
+
+                            # 2. Downgrade unverified Punch -> Non-Punch for any date absent in Form XVI
+                            for _, wr in w_master.iterrows():
+                                chk_wid = str(wr["Worker_ID"]).strip()
+                                valid_dates_for_w = synced_worker_dates.get(chk_wid, set())
+                                mask_down = (
+                                    (full_m_all["Worker_ID"].astype(str).str.strip() == chk_wid) &
+                                    (full_m_all["Date"].astype(str).str.startswith(target_ym)) &
+                                    (full_m_all["Duty_Location"] == "Punch") &
+                                    (~full_m_all["Date"].astype(str).isin(valid_dates_for_w))
                                 )
-                                fix_n = int(mask_fix.sum())
-                                if fix_n > 0:
+                                down_n = int(mask_down.sum())
+                                if down_n > 0:
                                     full_m_all = safe_update_df_rows(
                                         full_m_all,
-                                        mask_fix,
-                                        {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI"}
+                                        mask_down,
+                                        {"Duty_Location": "Non-Punch", "Remarks": "Auto-Converted to Non-Punch (Absent in Form XVI)"}
                                     )
-                                    auto_corrected_cnt += fix_n
+                                    downgraded_to_nonpunch_cnt += down_n
 
-                        if auto_corrected_cnt > 0:
+                        if upgraded_to_punch_cnt > 0 or downgraded_to_nonpunch_cnt > 0:
                             save_fn("muster_roll", full_m_all[MUSTER_ROLL_COLS])
 
                         other_f16 = f16_df[~f16_df["Wages_Period"].apply(period_matches)].copy() if (not f16_df.empty and "Wages_Period" in f16_df.columns) else pd.DataFrame(columns=TATA_FORM_XVI_COLS)
                         final_f16 = pd.concat([other_f16, pd.DataFrame(f16_rows_to_save)], ignore_index=True)
 
                         if save_fn("tata_form_xvi", final_f16[TATA_FORM_XVI_COLS]):
-                            st.success(f"Form XVI synchronized for {wage_period_str}! Auto-corrected {auto_corrected_cnt} 'Non-Punch' entries to 'Punch'.")
+                            st.success(
+                                f"Form XVI synchronized for {wage_period_str}! "
+                                f"Upgraded {upgraded_to_punch_cnt} 'Non-Punch' → 'Punch' | "
+                                f"Converted {downgraded_to_nonpunch_cnt} unverified 'Punch' → 'Non-Punch'."
+                            )
                             st.rerun()
 
         if is_f16_uploaded_for_month:
