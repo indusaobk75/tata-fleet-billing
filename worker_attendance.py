@@ -1134,7 +1134,8 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
         "Signature", "Initial of", "Units of", "SEE RULE", "CONTRACT IS CARRIED",
         "NATURE AND LOCATION", "NAME OF WORKMAN", "REGISTER OF WORKMAN",
         "NO. OF DAYS WORKED", "WAGES/PIECE RATE", "ALLOWANCE PAYMENTS",
-        "IMPRESSION OF WORKMAN", "HIS REPRESENTATIVE"
+        "IMPRESSION OF WORKMAN", "HIS REPRESENTATIVE", "CONTRACTOR OR HIS",
+        "NATURE OF PAYMENT", "TO BE INDICATED", "OF WORK DONE"
     ]
     all_lines = []
     for page in reader.pages:
@@ -1177,7 +1178,9 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                         name_tokens = [t for t in pre_tokens if not t.isdigit()]
 
                     raw_joined_name = normalize_name_key(" ".join(name_tokens))
-                    raw_joined_name = re.sub(r"^.*?\bREPRESENTATIVE\b\s*", "", raw_joined_name).strip()
+                    raw_joined_name = re.sub(r"^.*\bREPRESENTATIVE\b\s*", "", raw_joined_name).strip()
+                    raw_joined_name = re.sub(r"\bCONTRACTOR\s+OR\s+HIS\b.*$", "", raw_joined_name).strip()
+                    raw_joined_name = re.sub(r"\bPAYMENTS\s*\(.*$", "", raw_joined_name).strip()
                     clean_name = re.sub(
                         r"\b(HIGHLY\s+SKILLED|SEMI\s*-?\s*SKILLED|UN\s*-?\s*SKILLED|UNSKILLED|SKILLED|MASON\s+GRADE\s*[I12V]+|DRIVER\s+(?:LMV|HMV)|OPERATOR|HELPER|FITTER|WELDER|CARPENTER|SUPERVISOR)\b.*$",
                         "",
