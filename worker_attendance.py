@@ -1179,6 +1179,7 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                     raw_joined_name = normalize_name_key(" ".join(name_tokens))
                     raw_joined_name = re.sub(r"^.*\bREPRESENTATIVE\b\s*", "", raw_joined_name).strip()
                     raw_joined_name = re.sub(r"^.*?\bINDICATED\)\s*", "", raw_joined_name).strip()
+                    raw_joined_name = re.sub(r"^.*?\bOTHERS\b\s*", "", raw_joined_name).strip()
                     raw_joined_name = re.sub(r"\bCONTRACTOR\s+OR\s+HIS\b.*$", "", raw_joined_name).strip()
                     raw_joined_name = re.sub(r"\bPAYMENTS\s*\(.*$", "", raw_joined_name).strip()
                     clean_name = re.sub(
