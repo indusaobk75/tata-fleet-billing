@@ -992,202 +992,135 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
             })
 
     elif fname.endswith(".pdf"):
-        # Primary: Word-coordinate grid reader via pdfplumber (handles 28/30/31 days accurately)
-        try:
-            import pdfplumber
-            uploaded_file.seek(0)
-            with pdfplumber.open(uploaded_file) as pdf:
-                for page in pdf.pages:
-                    words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
-                    if not words:
-                        continue
+        import pdfplumber
+        uploaded_file.seek(0)
+        with pdfplumber.open(uploaded_file) as pdf:
+            for page in pdf.pages:
+                words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
+                if not words:
+                    continue
 
-                    sex_hdr = [w for w in words if str(w["text"]).strip().upper() == "SEX" and float(w["top"]) < 260]
-                    if sex_hdr:
-                        hdr_y_mid = (float(sex_hdr[0]["top"]) + float(sex_hdr[0]["bottom"])) / 2.0
-                        sex_hdr_x1 = float(sex_hdr[0]["x1"])
-                    else:
-                        hdr_y_mid = 140.0
-                        sex_hdr_x1 = 135.0
+                # 1. Detect all candidate date header tokens (01..31, including OCR/font artifacts 102->02, 107->07) in top header zone
+                cand_hdr_tokens = []
+                for w in words:
+                    w_top = float(w["top"])
+                    w_bot = float(w["bottom"])
+                    w_cx = (float(w["x0"]) + float(w["x1"])) / 2.0
+                    if w_top < 270 and w_cx > 120:
+                        raw_t = str(w["text"]).strip()
+                        if raw_t in ["102", "107"]:
+                            raw_t = raw_t[1:]
+                        if re.fullmatch(r"0?[1-9]|[12][0-9]|3[01]", raw_t):
+                            d_val = int(raw_t)
+                            if 1 <= d_val <= max_days:
+                                cand_hdr_tokens.append({
+                                    "day": d_val,
+                                    "cx": w_cx,
+                                    "ymid": (w_top + w_bot) / 2.0,
+                                    "bottom": w_bot
+                                })
 
-                    day_x_centers = {}
-                    header_y_max = hdr_y_mid + 8.0
-                    for w in words:
-                        w_top = float(w["top"])
-                        w_bot = float(w["bottom"])
-                        w_ymid = (w_top + w_bot) / 2.0
-                        w_cx = (float(w["x0"]) + float(w["x1"])) / 2.0
-                        if abs(w_ymid - hdr_y_mid) <= 18.0 and w_cx > sex_hdr_x1:
-                            txt_w = re.sub(r"\D", "", str(w["text"]).strip())
-                            if txt_w in ["102", "107"]:
-                                txt_w = txt_w[1:]
-                            if txt_w.isdigit():
-                                d_val = int(txt_w)
-                                if 1 <= d_val <= max_days:
-                                    day_x_centers[d_val] = w_cx
-                                    header_y_max = max(header_y_max, w_bot)
+                if len(cand_hdr_tokens) < 15:
+                    continue
 
-                    if len(day_x_centers) < 15:
-                        continue
+                # Group header tokens by Y-band (within 22pt vertical tolerance) and pick the densest date header band
+                best_band = []
+                for anchor in cand_hdr_tokens:
+                    band = [t for t in cand_hdr_tokens if abs(t["ymid"] - anchor["ymid"]) <= 22.0]
+                    unique_days = {t["day"] for t in band}
+                    if len(unique_days) > len({t["day"] for t in best_band}):
+                        best_band = band
 
-                    sorted_days = sorted(day_x_centers.keys())
-                    col_step = (day_x_centers[sorted_days[-1]] - day_x_centers[sorted_days[0]]) / max(1, (sorted_days[-1] - sorted_days[0]))
-                    min_grid_x = day_x_centers[sorted_days[0]] - (col_step * 0.6)
-                    max_grid_x = day_x_centers[sorted_days[-1]] + (col_step * 0.6)
+                if len({t["day"] for t in best_band}) < 15:
+                    continue
 
-                    sex_words = [
+                day_x_centers = {}
+                header_y_max = 0.0
+                for t in sorted(best_band, key=lambda x: x["cx"]):
+                    day_x_centers[t["day"]] = t["cx"]
+                    header_y_max = max(header_y_max, t["bottom"])
+
+                sorted_days = sorted(day_x_centers.keys())
+                col_step = (day_x_centers[sorted_days[-1]] - day_x_centers[sorted_days[0]]) / max(1, (sorted_days[-1] - sorted_days[0]))
+                min_grid_x = day_x_centers[sorted_days[0]] - (col_step * 0.65)
+                max_grid_x = day_x_centers[sorted_days[-1]] + (col_step * 0.65)
+
+                # 2. Anchor each worker row by 'Male' / 'Female'
+                sex_words = [
+                    w for w in words
+                    if str(w["text"]).strip().lower() in ["male", "female"] and float(w["top"]) > header_y_max
+                ]
+                sex_words.sort(key=lambda x: float(x["top"]))
+
+                for idx_s, sw in enumerate(sex_words):
+                    y_mid = (float(sw["top"]) + float(sw["bottom"])) / 2.0
+                    prev_mid = ((float(sex_words[idx_s - 1]["top"]) + float(sex_words[idx_s - 1]["bottom"])) / 2.0) if idx_s > 0 else header_y_max
+                    next_mid = ((float(sex_words[idx_s + 1]["top"]) + float(sex_words[idx_s + 1]["bottom"])) / 2.0) if idx_s + 1 < len(sex_words) else (float(page.height) - 25.0)
+
+                    band_top = max(header_y_max + 1.0, (prev_mid + y_mid) / 2.0)
+                    band_bot = (y_mid + next_mid) / 2.0
+
+                    band_words = [
                         w for w in words
-                        if str(w["text"]).strip().lower() in ["male", "female"] and float(w["top"]) > header_y_max
+                        if band_top <= ((float(w["top"]) + float(w["bottom"])) / 2.0) < band_bot
                     ]
-                    sex_words.sort(key=lambda x: float(x["top"]))
 
-                    for idx_s, sw in enumerate(sex_words):
-                        y_mid = (float(sw["top"]) + float(sw["bottom"])) / 2.0
-                        prev_mid = ((float(sex_words[idx_s - 1]["top"]) + float(sex_words[idx_s - 1]["bottom"])) / 2.0) if idx_s > 0 else header_y_max
-                        next_mid = ((float(sex_words[idx_s + 1]["top"]) + float(sex_words[idx_s + 1]["bottom"])) / 2.0) if idx_s + 1 < len(sex_words) else (float(page.height) - 25.0)
-
-                        band_top = max(header_y_max + 1.0, (prev_mid + y_mid) / 2.0)
-                        band_bot = (y_mid + next_mid) / 2.0
-
-                        band_words = [
-                            w for w in words
-                            if band_top <= ((float(w["top"]) + float(w["bottom"])) / 2.0) < band_bot
-                        ]
-
-                        sex_x0 = float(sw["x0"])
-                        left_words = [w for w in band_words if float(w["x1"]) <= sex_x0 + 2.0 and float(w["x0"]) > 32.0]
-                        left_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
-                        if not left_words:
-                            continue
-
-                        min_lx = min(float(w["x0"]) for w in left_words)
-                        x_split = min_lx + ((sex_x0 - min_lx) * 0.52)
-                        name_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) < x_split and not w["text"].strip().isdigit()]
-                        fath_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) >= x_split and not w["text"].strip().isdigit()]
-
-                        w_name = normalize_name_key(" ".join(name_toks))
-                        f_name = normalize_name_key(" ".join(fath_toks))
-                        if not w_name or "TOTAL" in w_name:
-                            continue
-
-                        right_words = [w for w in band_words if float(w["x0"]) > max_grid_x]
-                        right_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
-
-                        cert_total_att = None
-                        for rw in right_words:
-                            rt = str(rw["text"]).strip()
-                            if rt.isdigit() and 0 <= int(rt) <= max_days:
-                                cert_total_att = float(rt)
-                                break
-
-                        right_txt = " ".join([w["text"].strip() for w in right_words])
-                        p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
-                        flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
-                        nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
-                        rem_p_cnt = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
-
-                        grid_words = [w for w in band_words if min_grid_x <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= max_grid_x]
-                        punch_days_set = set()
-                        for gw in grid_words:
-                            gt = str(gw["text"]).strip().upper().rstrip(",.")
-                            if gt in ["P", "FLP", "NH", "NHP", "HD", "P/2"]:
-                                g_cx = (float(gw["x0"]) + float(gw["x1"])) / 2.0
-                                nearest_d = min(day_x_centers.keys(), key=lambda d: abs(day_x_centers[d] - g_cx))
-                                if abs(day_x_centers[nearest_d] - g_cx) <= (col_step * 0.65):
-                                    punch_days_set.add(nearest_d)
-
-                        final_count = cert_total_att if (cert_total_att is not None and cert_total_att > 0) else (rem_p_cnt if rem_p_cnt > 0 else float(len(punch_days_set)))
-                        if final_count <= 0:
-                            continue
-
-                        punch_dates = [f"{target_ym}-{d_n:02d}" for d_n in sorted(punch_days_set)]
-                        parsed_records.append({
-                            "Worker_Name": w_name,
-                            "Father_Husband_Name": f_name,
-                            "Punch_Days_Count": float(final_count),
-                            "Punch_Dates_List": ",".join(punch_dates)
-                        })
-        except Exception:
-            parsed_records = []
-
-        # Fallback: pypdf text extraction (guaranteed to extract all active workers even if pdfplumber is absent)
-        if not parsed_records and PYPDF_AVAILABLE:
-            uploaded_file.seek(0)
-            reader = pypdf.PdfReader(uploaded_file)
-            full_lines = []
-            ignore_kw = [
-                "FORM XVI", "MUSTER ROLL", "Name and address", "WAGES PERIOD",
-                "West Bokaro", "INDU SAO", "Serial No", "Father", "Husband",
-                "Name of", "Worker", "DATES", "Total", "Remark", "Attendan",
-                "Nature and location", "Principal Employer", "Establishment", "For the Month"
-            ]
-            for page in reader.pages:
-                txt = page.extract_text() or ""
-                for raw_ln in txt.split("\n"):
-                    ln = raw_ln.strip()
-                    if not ln or any(k.lower() in ln.lower() for k in ignore_kw):
+                    # 3. Extract Worker Name & Father/Husband Name (left of Sex column)
+                    sex_x0 = float(sw["x0"])
+                    left_words = [w for w in band_words if float(w["x1"]) <= sex_x0 + 2.0 and float(w["x0"]) > 30.0]
+                    left_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
+                    if not left_words:
                         continue
-                    if re.match(r"^(01|1\s+2\s+3\s+4|16\s+15|17\s+18|19\s+20)", ln):
+
+                    min_lx = min(float(w["x0"]) for w in left_words)
+                    x_split = min_lx + ((sex_x0 - min_lx) * 0.52)
+                    name_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) < x_split and not w["text"].strip().isdigit()]
+                    fath_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) >= x_split and not w["text"].strip().isdigit()]
+
+                    w_name = normalize_name_key(" ".join(name_toks))
+                    f_name = normalize_name_key(" ".join(fath_toks))
+                    if not w_name or "TOTAL" in w_name:
                         continue
-                    full_lines.append(ln)
 
-            entries = []
-            cur_buf = []
-            for ln in full_lines:
-                if re.match(r"^\d{1,3}\s+[A-Za-z]", ln) and cur_buf:
-                    entries.append(" ".join(cur_buf))
-                    cur_buf = [ln]
-                else:
-                    cur_buf.append(ln)
-            if cur_buf:
-                entries.append(" ".join(cur_buf))
+                    # 4. Read Certified Total Attendance & Remarks (right of date grid)
+                    right_words = [w for w in band_words if float(w["x0"]) > max_grid_x]
+                    right_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
 
-            for ent in entries:
-                ent_clean = re.sub(r"\s+", " ", ent).strip()
-                g_match = re.search(r"\b(Male|Female)\b", ent_clean, re.IGNORECASE)
-                if not g_match:
-                    continue
+                    cert_total_att = None
+                    for rw in right_words:
+                        rt = str(rw["text"]).strip()
+                        if rt.isdigit() and 0 <= int(rt) <= max_days:
+                            cert_total_att = float(rt)
+                            break
 
-                prefix_part = ent_clean[:g_match.start()].strip()
-                suffix_part = ent_clean[g_match.end():].strip()
-                prefix_no_sl = re.sub(r"^\d{1,3}\s+", "", prefix_part).strip()
-                name_words = [w for w in prefix_no_sl.split() if not w.isdigit()]
-                if len(name_words) < 2:
-                    continue
+                    right_txt = " ".join([w["text"].strip() for w in right_words])
+                    p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+                    flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+                    nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+                    rem_p_cnt = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
 
-                if len(name_words) == 2:
-                    w_name, f_name = name_words[0].upper(), name_words[1].upper()
-                elif len(name_words) == 3:
-                    w_name, f_name = " ".join(name_words[:2]).upper(), name_words[2].upper()
-                else:
-                    w_name, f_name = " ".join(name_words[:-2]).upper(), " ".join(name_words[-2:]).upper()
+                    # 5. Map ONLY Present markers ('P', 'FLP', 'NH', 'NHP', 'HD') by exact column X-center (strictly ignores 'O', '0', 'Ab', blank)
+                    grid_words = [w for w in band_words if min_grid_x <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= max_grid_x]
+                    punch_days_set = set()
+                    for gw in grid_words:
+                        gt = str(gw["text"]).strip().upper().rstrip(",.")
+                        if gt in ["P", "FLP", "NH", "NHP", "HD", "P/2"]:
+                            g_cx = (float(gw["x0"]) + float(gw["x1"])) / 2.0
+                            nearest_d = min(day_x_centers.keys(), key=lambda d: abs(day_x_centers[d] - g_cx))
+                            if abs(day_x_centers[nearest_d] - g_cx) <= (col_step * 0.65):
+                                punch_days_set.add(nearest_d)
 
-                p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", suffix_part, re.IGNORECASE)
-                flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", suffix_part, re.IGNORECASE)
-                nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", suffix_part, re.IGNORECASE)
-                rem_p_total = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
+                    final_count = cert_total_att if (cert_total_att is not None and cert_total_att > 0) else (rem_p_cnt if rem_p_cnt > 0 else float(len(punch_days_set)))
+                    if final_count <= 0:
+                        continue
 
-                rem_start_match = re.search(r"\b(P|FLP|NHP?|O|Ab)\s*:", suffix_part, re.IGNORECASE)
-                cells_part = suffix_part[:rem_start_match.start()].strip() if rem_start_match else suffix_part
-                toks = cells_part.split()
-
-                cert_tot_att = None
-                for tk in toks:
-                    tk_up = tk.upper().rstrip(",.")
-                    if tk_up.isdigit() and 1 <= int(tk_up) <= max_days:
-                        cert_tot_att = float(tk_up)
-                        break
-
-                final_cnt = cert_tot_att if (cert_tot_att is not None and cert_tot_att > 0) else rem_p_total
-                if final_cnt <= 0:
-                    continue
-
-                parsed_records.append({
-                    "Worker_Name": normalize_name_key(w_name),
-                    "Father_Husband_Name": normalize_name_key(f_name),
-                    "Punch_Days_Count": float(final_cnt),
-                    "Punch_Dates_List": ""
-                })
+                    punch_dates = [f"{target_ym}-{d_n:02d}" for d_n in sorted(punch_days_set)]
+                    parsed_records.append({
+                        "Worker_Name": w_name,
+                        "Father_Husband_Name": f_name,
+                        "Punch_Days_Count": float(final_count),
+                        "Punch_Dates_List": ",".join(punch_dates)
+                    })
 
     return pd.DataFrame(parsed_records)
 
