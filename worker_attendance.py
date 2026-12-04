@@ -1134,8 +1134,7 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
         "Signature", "Initial of", "Units of", "SEE RULE", "CONTRACT IS CARRIED",
         "NATURE AND LOCATION", "NAME OF WORKMAN", "REGISTER OF WORKMAN",
         "NO. OF DAYS WORKED", "WAGES/PIECE RATE", "ALLOWANCE PAYMENTS",
-        "IMPRESSION OF WORKMAN", "HIS REPRESENTATIVE", "CONTRACTOR OR HIS",
-        "NATURE OF PAYMENT", "TO BE INDICATED", "OF WORK DONE"
+        "IMPRESSION OF WORKMAN"
     ]
     all_lines = []
     for page in reader.pages:
@@ -1179,6 +1178,7 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
 
                     raw_joined_name = normalize_name_key(" ".join(name_tokens))
                     raw_joined_name = re.sub(r"^.*\bREPRESENTATIVE\b\s*", "", raw_joined_name).strip()
+                    raw_joined_name = re.sub(r"^.*?\bINDICATED\)\s*", "", raw_joined_name).strip()
                     raw_joined_name = re.sub(r"\bCONTRACTOR\s+OR\s+HIS\b.*$", "", raw_joined_name).strip()
                     raw_joined_name = re.sub(r"\bPAYMENTS\s*\(.*$", "", raw_joined_name).strip()
                     clean_name = re.sub(
@@ -1197,7 +1197,7 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                         })
                     buffer = ""
     return pd.DataFrame(records)
-
+    
 # ----------------- PAYROLL & ADVANCE CARRY-FORWARD ENGINE (OPTION 1 PRO-RATA FUEL) -----------------
 def calculate_statutory_pf_esic(punch_wages_only, stat_cfg=None):
     if punch_wages_only <= 0:
