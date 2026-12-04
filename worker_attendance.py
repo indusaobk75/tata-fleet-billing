@@ -1469,7 +1469,12 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
                 if f17_net > 0:
                     if f17_net > (agreed_net_before_adv - fuel_allowance_earned) and non_punch_days == 0 and paid_leave_days == 0:
                         is_f17_higher = True
-                    balance_topup_pool = max(0.0, agreed_net_before_adv - f17_net)
+                    raw_diff = agreed_net_before_adv - f17_net
+                    # Ignore <= Rs. 2 PF/ESIC paise rounding difference when there are no extra Non-Punch/Leave/OT/Fuel components
+                    if 0 < raw_diff <= 2.0 and non_punch_days == 0 and paid_leave_days == 0 and ot_hrs == 0 and fuel_allowance_earned == 0:
+                        balance_topup_pool = 0.0
+                    else:
+                        balance_topup_pool = max(0.0, raw_diff)
                 else:
                     balance_topup_pool = agreed_net_before_adv
 
