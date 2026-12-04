@@ -1146,10 +1146,6 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                 if desig_hdr:
                     name_x1 = float(desig_hdr[0]["x0"]) - 2.0
 
-                days_hdr = [w for w in words if "DAYS" in str(w["text"]).upper() and float(w["top"]) < float(rate_words[0]["top"])]
-                days_x0 = float(days_hdr[0]["x0"]) - 12.0 if days_hdr else (float(rate_words[0]["x0"]) - 45.0)
-                days_x1 = float(rate_words[0]["x0"]) - 2.0
-
                 net_hdr = [w for w in words if "NET" in str(w["text"]).upper() and float(w["top"]) < float(rate_words[0]["top"])]
                 net_x0 = float(net_hdr[0]["x0"]) - 15.0 if net_hdr else (float(page.width) - 130.0)
 
@@ -1186,16 +1182,21 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                         clean_name,
                         flags=re.IGNORECASE
                     ).strip()
+                    clean_name = re.sub(r"\d+$", "", clean_name).strip()
 
                     if not clean_name or "TOTAL" in clean_name or "WORKMAN" in clean_name:
                         continue
 
-                    day_words = [
+                    # Approved Days: numeric token immediately to the left of the rate formula (rw["x0"])
+                    rw_x0 = float(rw["x0"])
+                    left_num_words = [
                         w for w in row_words
-                        if days_x0 <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= days_x1
+                        if float(w["x1"]) <= rw_x0 + 2.0
+                        and float(w["x0"]) > name_x1
                         and re.fullmatch(r"\d+(\.\d+)?", str(w["text"]).strip())
                     ]
-                    days_worked = float(day_words[0]["text"]) if day_words else 0.0
+                    left_num_words.sort(key=lambda w: float(w["x0"]))
+                    days_worked = float(left_num_words[-1]["text"]) if left_num_words else 0.0
 
                     net_words = [
                         w for w in row_words
