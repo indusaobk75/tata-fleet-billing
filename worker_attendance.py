@@ -1131,7 +1131,10 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
         "Certified that the amount", "Signatory of the Certifying", "Total:-",
         "CIVIL WORK", "West Bokaro", "INDU SAO", "Serial No.", "Designation",
         "Basic Wages", "Dearness", "Overtime", "Other Cash", "Net Amount",
-        "Signature", "Initial of", "Units of"
+        "Signature", "Initial of", "Units of", "SEE RULE", "CONTRACT IS CARRIED",
+        "NATURE AND LOCATION", "NAME OF WORKMAN", "REGISTER OF WORKMAN",
+        "NO. OF DAYS WORKED", "WAGES/PIECE RATE", "ALLOWANCE PAYMENTS",
+        "IMPRESSION OF WORKMAN", "HIS REPRESENTATIVE"
     ]
     all_lines = []
     for page in reader.pages:
@@ -1174,8 +1177,9 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                         name_tokens = [t for t in pre_tokens if not t.isdigit()]
 
                     raw_joined_name = normalize_name_key(" ".join(name_tokens))
+                    raw_joined_name = re.sub(r"^.*?\bREPRESENTATIVE\b\s*", "", raw_joined_name).strip()
                     clean_name = re.sub(
-                        r"\b(HIGHLY\s+SKILLED|SEMI\s*-?\s*SKILLED|UN\s*-?\s*SKILLED|UNSKILLED|SKILLED)\b.*$",
+                        r"\b(HIGHLY\s+SKILLED|SEMI\s*-?\s*SKILLED|UN\s*-?\s*SKILLED|UNSKILLED|SKILLED|MASON\s+GRADE\s*[I12V]+|DRIVER\s+(?:LMV|HMV)|OPERATOR|HELPER|FITTER|WELDER|CARPENTER|SUPERVISOR)\b.*$",
                         "",
                         raw_joined_name,
                         flags=re.IGNORECASE
@@ -1190,7 +1194,6 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                         })
                     buffer = ""
     return pd.DataFrame(records)
-
 
 # ----------------- PAYROLL & ADVANCE CARRY-FORWARD ENGINE (OPTION 1 PRO-RATA FUEL) -----------------
 def calculate_statutory_pf_esic(punch_wages_only, stat_cfg=None):
