@@ -994,13 +994,15 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
     elif fname.endswith(".pdf"):
         import pdfplumber
         uploaded_file.seek(0)
+        saved_day_x_centers = {}
+
         with pdfplumber.open(uploaded_file) as pdf:
             for page in pdf.pages:
-                words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
+                words = page.extract_words(x_tolerance=3, y_tolerance=3, keep_blank_chars=False, use_text_flow=False)
                 if not words:
                     continue
 
-                # 1. Detect all candidate date header tokens (01..31, including OCR/font artifacts 102->02, 107->07) in top header zone
+                # 1. Detect date headers (01..31) on this page; if continuation page lacks header, reuse Page 1 X-coordinates
                 cand_hdr_tokens = []
                 for w in words:
                     w_top = float(w["top"])
@@ -1020,25 +1022,24 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                                     "bottom": w_bot
                                 })
 
-                if len(cand_hdr_tokens) < 15:
-                    continue
-
-                # Group header tokens by Y-band (within 22pt vertical tolerance) and pick the densest date header band
                 best_band = []
                 for anchor in cand_hdr_tokens:
                     band = [t for t in cand_hdr_tokens if abs(t["ymid"] - anchor["ymid"]) <= 22.0]
-                    unique_days = {t["day"] for t in band}
-                    if len(unique_days) > len({t["day"] for t in best_band}):
+                    if len({t["day"] for t in band}) > len({t["day"] for t in best_band}):
                         best_band = band
 
-                if len({t["day"] for t in best_band}) < 15:
+                if len({t["day"] for t in best_band}) >= 15:
+                    day_x_centers = {}
+                    header_y_max = 0.0
+                    for t in sorted(best_band, key=lambda x: x["cx"]):
+                        day_x_centers[t["day"]] = t["cx"]
+                        header_y_max = max(header_y_max, t["bottom"])
+                    saved_day_x_centers = dict(day_x_centers)
+                elif saved_day_x_centers:
+                    day_x_centers = dict(saved_day_x_centers)
+                    header_y_max = 20.0
+                else:
                     continue
-
-                day_x_centers = {}
-                header_y_max = 0.0
-                for t in sorted(best_band, key=lambda x: x["cx"]):
-                    day_x_centers[t["day"]] = t["cx"]
-                    header_y_max = max(header_y_max, t["bottom"])
 
                 sorted_days = sorted(day_x_centers.keys())
                 col_step = (day_x_centers[sorted_days[-1]] - day_x_centers[sorted_days[0]]) / max(1, (sorted_days[-1] - sorted_days[0]))
@@ -1099,7 +1100,7 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                     nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
                     rem_p_cnt = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
 
-                    # 5. Map ONLY Present markers ('P', 'FLP', 'NH', 'NHP', 'HD') by exact column X-center (strictly ignores 'O', '0', 'Ab', blank)
+                    # 5. Map ONLY Present markers ('P', 'FLP', 'NH', 'NHP', 'HD') by exact column X-center
                     grid_words = [w for w in band_words if min_grid_x <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= max_grid_x]
                     punch_days_set = set()
                     for gw in grid_words:
@@ -1123,7 +1124,6 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                     })
 
     return pd.DataFrame(parsed_records)
-
 
 def parse_tata_form_xvii_pdf(uploaded_pdf_file):
     if not PYPDF_AVAILABLE:
@@ -3887,8 +3887,14 @@ def render_attendance_module(
                     with st.expander(f"📋 View Saved Form XVII Records ({saved_cnt_17} Workers)", expanded=False):
                         disp_17_cols = [c for c in ["Worker_ID", "Worker_Name", "Register_Sl_No", "Approved_Days", "Net_Amount_Paid", "Uploaded_At"] if c in f17_month_saved.columns]
                         st.dataframe(f17_month_saved[disp_17_cols], use_container_width=True, hide_index=True)
-                        if is_admin and st.button(f"🗑️ Clear {wage_period_str} Form XVII Data", type="secondary", key=f"clr_f17_{target_ym}"):
+                       if is_admin and st.button(f"🗑️ Clear {wage_period_str} Form XVII Data", type="secondary", key=f"clr_f17_{target_ym}"):
                             rem_tata = tata_df[~tata_df["Wages_Period"].apply(period_matches)].copy()
+                            if rem_tata.empty:
+                                rem_tata = pd.DataFrame([{
+                                    "Wages_Period": "CLEARED", "Worker_ID": "", "Worker_Name": "",
+                                    "Register_Sl_No": "", "Approved_Days": 0.0, "Net_Amount_Paid": 0.0,
+                                    "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                }])
                             if save_fn("tata_form_xvii", rem_tata[TATA_COMPLIANCE_COLS]):
                                 st.success(f"Cleared Form XVII data for {wage_period_str}.")
                                 st.rerun()
