@@ -1122,82 +1122,102 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
 
 
 def parse_tata_form_xvii_pdf(uploaded_pdf_file):
-    if not PYPDF_AVAILABLE:
-        return pd.DataFrame()
-    reader = pypdf.PdfReader(uploaded_pdf_file)
-    records = []
-    header_keywords = [
-        "FORM XVII", "REGISTER OF WAGES", "Name and address", "WAGES PERIOD",
-        "Certified that the amount", "Signatory of the Certifying", "Total:-",
-        "CIVIL WORK", "West Bokaro", "INDU SAO", "Serial No.", "Designation",
-        "Basic Wages", "Dearness", "Overtime", "Other Cash", "Net Amount",
-        "Signature", "Initial of", "Units of", "SEE RULE", "CONTRACT IS CARRIED",
-        "NATURE AND LOCATION", "NAME OF WORKMAN", "REGISTER OF WORKMAN",
-        "NO. OF DAYS WORKED", "WAGES/PIECE RATE", "ALLOWANCE PAYMENTS",
-        "IMPRESSION OF WORKMAN"
-    ]
-    all_lines = []
-    for page in reader.pages:
-        txt = page.extract_text()
-        if not txt:
-            continue
-        page_lines = [l.strip() for l in txt.split("\n") if l.strip()]
-        for l in page_lines:
-            if any(k.lower() in l.lower() for k in header_keywords):
-                continue
-            if re.search(r"^1\s+2\s+3\s+4\s+5", l):
-                continue
-            all_lines.append(l)
+    # Coordinate-based table extractor via pdfplumber (immune to page headers & trade column bleed)
+    try:
+        import pdfplumber
+        uploaded_pdf_file.seek(0)
+        records = []
+        with pdfplumber.open(uploaded_pdf_file) as pdf:
+            for page in pdf.pages:
+                words = page.extract_words(x_tolerance=5, y_tolerance=3, keep_blank_chars=False, use_text_flow=False)
+                if not words:
+                    continue
 
-    buffer = ""
-    for line in all_lines:
-        buffer = (buffer + " " + line).strip()
-        rate_match = re.search(r"\b\d{3}\+\d{3}[\=\-\s]\d{3}\b", buffer)
-        if rate_match:
-            parts = buffer.split()
-            if len(parts) >= 7 and parts[-1].isdigit():
-                formula_idx = -1
-                for p_i, p in enumerate(parts):
-                    if re.search(r"\d{3}\+\d{3}", p):
-                        formula_idx = p_i
-                        break
-                if formula_idx >= 3:
-                    days_worked = float(parts[formula_idx - 1])
-                    net_amount = float(parts[-1])
+                rate_words = [
+                    w for w in words
+                    if re.search(r"\d{3}\+\d{3}", str(w["text"]).strip())
+                ]
+                rate_words.sort(key=lambda w: float(w["top"]))
+                if not rate_words:
+                    continue
 
-                    pre_tokens = parts[:formula_idx - 1]
-                    if pre_tokens and pre_tokens[0].isdigit():
-                        pre_tokens = pre_tokens[1:]
+                name_x0, name_x1 = 38.0, 195.0
+                desig_hdr = [w for w in words if "DESIGNATION" in str(w["text"]).upper() and float(w["top"]) < float(rate_words[0]["top"])]
+                if desig_hdr:
+                    name_x1 = float(desig_hdr[0]["x0"]) - 2.0
 
-                    reg_sl_no = ""
-                    if pre_tokens and pre_tokens[-1].isdigit():
-                        reg_sl_no = pre_tokens[-1]
-                        name_tokens = pre_tokens[:-1]
-                    else:
-                        name_tokens = [t for t in pre_tokens if not t.isdigit()]
+                days_hdr = [w for w in words if "DAYS" in str(w["text"]).upper() and float(w["top"]) < float(rate_words[0]["top"])]
+                days_x0 = float(days_hdr[0]["x0"]) - 12.0 if days_hdr else (float(rate_words[0]["x0"]) - 45.0)
+                days_x1 = float(rate_words[0]["x0"]) - 2.0
 
-                    raw_joined_name = normalize_name_key(" ".join(name_tokens))
-                    raw_joined_name = re.sub(r"^.*\bREPRESENTATIVE\b\s*", "", raw_joined_name).strip()
-                    raw_joined_name = re.sub(r"^.*?\bINDICATED\)\s*", "", raw_joined_name).strip()
-                    raw_joined_name = re.sub(r"^.*?\bOTHERS\b\s*", "", raw_joined_name).strip()
-                    raw_joined_name = re.sub(r"\bCONTRACTOR\s+OR\s+HIS\b.*$", "", raw_joined_name).strip()
-                    raw_joined_name = re.sub(r"\bPAYMENTS\s*\(.*$", "", raw_joined_name).strip()
+                net_hdr = [w for w in words if "NET" in str(w["text"]).upper() and float(w["top"]) < float(rate_words[0]["top"])]
+                net_x0 = float(net_hdr[0]["x0"]) - 15.0 if net_hdr else (float(page.width) - 130.0)
+
+                first_row_y = float(rate_words[0]["top"])
+                hdr_bottoms = [
+                    float(w["bottom"]) for w in words
+                    if float(w["bottom"]) < (first_row_y - 6.0) and float(w["top"]) > (first_row_y - 45.0)
+                ]
+                table_top_y = max(hdr_bottoms) if hdr_bottoms else (first_row_y - 22.0)
+
+                for idx_r, rw in enumerate(rate_words):
+                    y_mid = (float(rw["top"]) + float(rw["bottom"])) / 2.0
+                    prev_mid = ((float(rate_words[idx_r - 1]["top"]) + float(rate_words[idx_r - 1]["bottom"])) / 2.0) if idx_r > 0 else table_top_y
+                    next_mid = ((float(rate_words[idx_r + 1]["top"]) + float(rate_words[idx_r + 1]["bottom"])) / 2.0) if idx_r + 1 < len(rate_words) else (float(rw["bottom"]) + 24.0)
+
+                    band_top = max(table_top_y + 0.5, (prev_mid + y_mid) / 2.0)
+                    band_bot = (y_mid + next_mid) / 2.0
+
+                    row_words = [
+                        w for w in words
+                        if band_top <= ((float(w["top"]) + float(w["bottom"])) / 2.0) < band_bot
+                    ]
+
+                    name_words = [
+                        w for w in row_words
+                        if name_x0 <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= name_x1
+                        and not str(w["text"]).strip().isdigit()
+                    ]
+                    name_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
+                    clean_name = normalize_name_key(" ".join([w["text"].strip() for w in name_words]))
                     clean_name = re.sub(
                         r"\b(HIGHLY\s+SKILLED|SEMI\s*-?\s*SKILLED|UN\s*-?\s*SKILLED|UNSKILLED|SKILLED|MASON\s+GRADE\s*[I12V]+|DRIVER\s+(?:LMV|HMV)|OPERATOR|HELPER|FITTER|WELDER|CARPENTER|SUPERVISOR)\b.*$",
                         "",
-                        raw_joined_name,
+                        clean_name,
                         flags=re.IGNORECASE
                     ).strip()
 
-                    if clean_name and net_amount > 0:
+                    if not clean_name or "TOTAL" in clean_name or "WORKMAN" in clean_name:
+                        continue
+
+                    day_words = [
+                        w for w in row_words
+                        if days_x0 <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= days_x1
+                        and re.fullmatch(r"\d+(\.\d+)?", str(w["text"]).strip())
+                    ]
+                    days_worked = float(day_words[0]["text"]) if day_words else 0.0
+
+                    net_words = [
+                        w for w in row_words
+                        if ((float(w["x0"]) + float(w["x1"])) / 2.0) >= net_x0
+                        and re.fullmatch(r"\d+(\.\d+)?", str(w["text"]).strip())
+                    ]
+                    net_words.sort(key=lambda w: float(w["x0"]))
+                    net_amount = float(net_words[0]["text"]) if net_words else 0.0
+
+                    if net_amount > 0:
                         records.append({
                             "Worker_Name": clean_name,
-                            "Register_Sl_No": reg_sl_no,
+                            "Register_Sl_No": "",
                             "Approved_Days": days_worked,
                             "Net_Amount_Paid": net_amount
                         })
-                    buffer = ""
-    return pd.DataFrame(records)
+        if records:
+            return pd.DataFrame(records)
+    except Exception:
+        pass
+
+    return pd.DataFrame()
     
 # ----------------- PAYROLL & ADVANCE CARRY-FORWARD ENGINE (OPTION 1 PRO-RATA FUEL) -----------------
 def calculate_statutory_pf_esic(punch_wages_only, stat_cfg=None):
