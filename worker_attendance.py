@@ -998,7 +998,7 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
 
         with pdfplumber.open(uploaded_file) as pdf:
             for page in pdf.pages:
-                words = page.extract_words(x_tolerance=3, y_tolerance=3, keep_blank_chars=False, use_text_flow=False)
+                words = page.extract_words(x_tolerance=5, y_tolerance=3, keep_blank_chars=False, use_text_flow=False)
                 if not words:
                     continue
 
@@ -1077,6 +1077,9 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
 
                     w_name = normalize_name_key(" ".join(name_toks))
                     f_name = normalize_name_key(" ".join(fath_toks))
+                    # Strip any repeated column header words if present on continuation pages
+                    w_name = re.sub(r"^.*?\bWORKER\b\s*", "", w_name).strip()
+                    f_name = re.sub(r"^.*?\bNAME\b\s*", "", f_name).strip()
                     if not w_name or "TOTAL" in w_name:
                         continue
 
@@ -1119,7 +1122,6 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                     })
 
     return pd.DataFrame(parsed_records)
-
 
 def parse_tata_form_xvii_pdf(uploaded_pdf_file):
     # Coordinate-based table extractor via pdfplumber (immune to page headers & trade column bleed)
