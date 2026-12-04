@@ -1002,7 +1002,6 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                 if not words:
                     continue
 
-                # 1. Detect date headers (01..31) on this page; if continuation page lacks header, reuse Page 1 X-coordinates
                 cand_hdr_tokens = []
                 for w in words:
                     w_top = float(w["top"])
@@ -1046,7 +1045,6 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                 min_grid_x = day_x_centers[sorted_days[0]] - (col_step * 0.65)
                 max_grid_x = day_x_centers[sorted_days[-1]] + (col_step * 0.65)
 
-                # 2. Anchor each worker row by 'Male' / 'Female'
                 sex_words = [
                     w for w in words
                     if str(w["text"]).strip().lower() in ["male", "female"] and float(w["top"]) > header_y_max
@@ -1066,7 +1064,6 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                         if band_top <= ((float(w["top"]) + float(w["bottom"])) / 2.0) < band_bot
                     ]
 
-                    # 3. Extract Worker Name & Father/Husband Name (left of Sex column)
                     sex_x0 = float(sw["x0"])
                     left_words = [w for w in band_words if float(w["x1"]) <= sex_x0 + 2.0 and float(w["x0"]) > 30.0]
                     left_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
@@ -1083,7 +1080,6 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                     if not w_name or "TOTAL" in w_name:
                         continue
 
-                    # 4. Read Certified Total Attendance & Remarks (right of date grid)
                     right_words = [w for w in band_words if float(w["x0"]) > max_grid_x]
                     right_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
 
@@ -1100,7 +1096,6 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                     nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
                     rem_p_cnt = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
 
-                    # 5. Map ONLY Present markers ('P', 'FLP', 'NH', 'NHP', 'HD') by exact column X-center
                     grid_words = [w for w in band_words if min_grid_x <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= max_grid_x]
                     punch_days_set = set()
                     for gw in grid_words:
@@ -1124,6 +1119,7 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                     })
 
     return pd.DataFrame(parsed_records)
+
 
 def parse_tata_form_xvii_pdf(uploaded_pdf_file):
     if not PYPDF_AVAILABLE:
@@ -1177,7 +1173,14 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                     else:
                         name_tokens = [t for t in pre_tokens if not t.isdigit()]
 
-                    clean_name = normalize_name_key(" ".join(name_tokens))
+                    raw_joined_name = normalize_name_key(" ".join(name_tokens))
+                    clean_name = re.sub(
+                        r"\b(HIGHLY\s+SKILLED|SEMI\s*-?\s*SKILLED|UN\s*-?\s*SKILLED|UNSKILLED|SKILLED)\b.*$",
+                        "",
+                        raw_joined_name,
+                        flags=re.IGNORECASE
+                    ).strip()
+
                     if clean_name and net_amount > 0:
                         records.append({
                             "Worker_Name": clean_name,
@@ -3887,7 +3890,7 @@ def render_attendance_module(
                     with st.expander(f"📋 View Saved Form XVII Records ({saved_cnt_17} Workers)", expanded=False):
                         disp_17_cols = [c for c in ["Worker_ID", "Worker_Name", "Register_Sl_No", "Approved_Days", "Net_Amount_Paid", "Uploaded_At"] if c in f17_month_saved.columns]
                         st.dataframe(f17_month_saved[disp_17_cols], use_container_width=True, hide_index=True)
-                       if is_admin and st.button(f"🗑️ Clear {wage_period_str} Form XVII Data", type="secondary", key=f"clr_f17_{target_ym}"):
+                        if is_admin and st.button(f"🗑️ Clear {wage_period_str} Form XVII Data", type="secondary", key=f"clr_f17_{target_ym}"):
                             rem_tata = tata_df[~tata_df["Wages_Period"].apply(period_matches)].copy()
                             if rem_tata.empty:
                                 rem_tata = pd.DataFrame([{
