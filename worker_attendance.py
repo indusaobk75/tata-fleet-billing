@@ -521,11 +521,13 @@ def snap_pdf_row_to_master(raw_wname, raw_fname, w_master_df):
 
     w_col = _collapse_name_chars(w_clean)
     f_col = _collapse_name_chars(f_clean)
+    wf_sorted = "".join(sorted(w_col + f_col))
     w_fuz = _normalize_fuzzy_person_name(w_clean).replace(" ", "")
 
     exact_hits = []
     fuzzy_hits = []
     sub_hits = []
+    anagram_hits = []
 
     for _, r in w_master_df.iterrows():
         m_wid = str(r.get("Worker_ID", "")).strip()
@@ -541,10 +543,12 @@ def snap_pdf_row_to_master(raw_wname, raw_fname, w_master_df):
             exact_hits.append((m_wid, m_name, m_fath, m_fcol))
         elif w_fuz == m_nfuz:
             fuzzy_hits.append((m_wid, m_name, m_fath, m_fcol))
-        elif len(m_ncol) >= 6 and (m_ncol in w_col) and f_col and m_fcol and (m_fcol in f_col or f_col in m_fcol):
+        elif len(m_ncol) >= 6 and (m_ncol in w_col) and (not f_col or not m_fcol or m_fcol in f_col or f_col in m_fcol):
             sub_hits.append((m_wid, m_name, m_fath, m_fcol))
+        elif f_col and m_fcol and len(wf_sorted) >= 12 and wf_sorted == "".join(sorted(m_ncol + m_fcol)):
+            anagram_hits.append((m_wid, m_name, m_fath, m_fcol))
 
-    cands = exact_hits or fuzzy_hits or sub_hits
+    cands = exact_hits or fuzzy_hits or sub_hits or anagram_hits
     if len(cands) == 1:
         return cands[0][0], cands[0][1], (cands[0][2] or f_clean)
     elif len(cands) > 1:
@@ -1168,8 +1172,10 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                             if abs(day_x_centers[nearest_d] - g_cx) <= (col_step * 0.65):
                                 punch_days_set.add(nearest_d)
 
-                    final_count = cert_total_att if (cert_total_att is not None and cert_total_att > 0) else (rem_p_cnt if rem_p_cnt > 0 else float(len(punch_days_set)))
-                    if final_count <= 0:
+                    if cert_total_att is not None and cert_total_att == 0:
+                        continue
+                    final_count = cert_total_att if (cert_total_att is not None and 0 < cert_total_att <= max_days) else (rem_p_cnt if 0 < rem_p_cnt <= max_days else float(len(punch_days_set)))
+                    if final_count <= 0 or final_count > max_days:
                         continue
 
                     punch_dates = [f"{target_ym}-{d_n:02d}" for d_n in sorted(punch_days_set)]
