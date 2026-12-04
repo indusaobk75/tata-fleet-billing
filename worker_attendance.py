@@ -4325,6 +4325,12 @@ def render_attendance_module(
                 st.dataframe(recon_df_view, use_container_width=True, hide_index=True)
 
                 # --- SELECTIVE MISMATCH & EXCESS RESOLVER ---
+                already_posted_excess_wids = set()
+                rem_tag_chk = f"Form XVII Compliance Excess ({wage_period_str})"
+                if adv_df is not None and not adv_df.empty and "Worker_ID" in adv_df.columns and "Remarks" in adv_df.columns:
+                    posted_hits = adv_df[adv_df["Remarks"].astype(str).str.strip() == rem_tag_chk]
+                    already_posted_excess_wids = set(posted_hits["Worker_ID"].astype(str).str.strip().tolist())
+
                 mismatch_candidates = []
                 for wid_m, pm in payroll_results.items():
                     f17_d = float(pm.get("Form_XVII_Days", 0.0))
@@ -4346,11 +4352,14 @@ def render_attendance_module(
                     day_gap = round(f17_d - tot_att_d, 1)
 
                     if excess_amt > 2.0 or day_gap > 0:
-                        default_act = (
-                            "🔄 Sync Attendance to Form XVII (Missing Field Entry)"
-                            if tot_att_d == 0
-                            else "💸 Post Excess to Advance Ledger"
-                        )
+                        is_posted_now = (wid_m in already_posted_excess_wids)
+                        if is_posted_now:
+                            default_act = "✅ Already Posted to Advance Ledger"
+                        elif tot_att_d == 0:
+                            default_act = "🔄 Sync Attendance to Form XVII (Missing Field Entry)"
+                        else:
+                            default_act = "💸 Post Excess to Advance Ledger"
+
                         mismatch_candidates.append({
                             "Worker_ID": wid_m,
                             "Name": pm["Worker_Name"],
@@ -4361,6 +4370,9 @@ def render_attendance_module(
                             "Excess_Amount (₹)": excess_amt,
                             "Action": default_act
                         })
+
+                if st.session_state.get(f"mm_flash_msg_{target_ym}"):
+                    st.success(st.session_state.pop(f"mm_flash_msg_{target_ym}"))
 
                 if mismatch_candidates and not is_cur_month_locked and is_admin:
                     st.markdown("---")
@@ -4382,12 +4394,13 @@ def render_attendance_module(
                                     options=[
                                         "🔄 Sync Attendance to Form XVII (Missing Field Entry)",
                                         "💸 Post Excess to Advance Ledger",
+                                        "✅ Already Posted to Advance Ledger",
                                         "⏭️ Ignore / Keep As-Is"
                                     ],
                                     required=True
                                 )
                             },
-                            key=f"mm_resolver_editor_{target_ym}"
+                            key=f"mm_resolver_editor_{target_ym}_{len(already_posted_excess_wids)}"
                         )
 
                         if st.button(f"🚀 Apply Selected Mismatch Actions ({wage_period_str})", type="primary", key=f"btn_apply_mm_{target_ym}"):
@@ -4482,7 +4495,7 @@ def render_attendance_module(
 
                                     rem_tag = f"Form XVII Compliance Excess ({wage_period_str})"
                                     adv_cur_df = adv_cur_df[
-                                        ~((adv_cur_df["Worker_ID"].astype(str).str.strip() == a_wid) & (adv_cur_df["Remarks"].astype(str) == rem_tag))
+                                        ~((adv_cur_df["Worker_ID"].astype(str).str.strip() == a_wid) & (adv_cur_df["Remarks"].astype(str).str.strip() == rem_tag))
                                     ].copy()
 
                                     w_meta = w_lookup_all[a_wid]
@@ -4502,55 +4515,18 @@ def render_attendance_module(
 
                                 if new_adv_rows:
                                     merged_adv_save = pd.concat([adv_cur_df, pd.DataFrame(new_adv_rows)], ignore_index=True)
-                                    save_fn("worker_advances", merged_adv_save[ADVANCE_LOG_COLS])
+                                    if not save_fn("worker_advances", merged_adv_save[ADVANCE_LOG_COLS]):
+                                        st.error("Failed to save to worker_advances sheet.")
+                                        st.stop()
 
                             if att_synced_cnt > 0 or adv_posted_cnt > 0:
-                                st.success(
+                                st.session_state[f"mm_flash_msg_{target_ym}"] = (
                                     f"Done! Synced attendance for **{att_synced_cnt} worker(s)** and posted **₹{adv_posted_tot:,.0f}** "
-                                    f"excess advance across **{adv_posted_cnt} worker(s)** (effective `{next_m_first_dt if adv_posted_cnt > 0 else target_ym}`)."
+                                    f"excess advance across **{adv_posted_cnt} worker(s)** (dated `{next_m_first_dt if adv_posted_cnt > 0 else target_ym}`)."
                                 )
                                 st.rerun()
                             else:
-                                st.info("No actionable rows selected (all set to Ignore).")
-
-                st.markdown("---")
-                act_b1, act_b2 = st.columns([1.2, 1.4])
-                with act_b1:
-                    st.download_button(
-                        label=f"📥 Export {wage_period_str} Payroll Sheet (CSV)",
-                        data=recon_df_view.to_csv(index=False).encode("utf-8"),
-                        file_name=f"M_s_INDU_SAO_Payroll_{wage_period_str}.csv",
-                        mime="text/csv",
-                        type="secondary",
-                        use_container_width=True
-                    )
-                with act_b2:
-                    if not is_cur_month_locked and is_admin:
-                        if st.button(f"🔒 Mark {wage_period_str} as PAID & LOCK Month", type="primary", use_container_width=True, key=f"btn_lock_month_{target_ym}"):
-                            lock_df = load_fn("payroll_month_locks")
-                            if lock_df.empty or "Wages_Period" not in lock_df.columns:
-                                lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
-                            else:
-                                lock_df = lock_df[lock_df["Wages_Period"].astype(str).str.strip() != target_ym].copy()
-
-                            f17_tot_v = float(recon_df_view["Form XVII Bank (₹)"].sum())
-                            np_tot_v = float(recon_df_view["Balance Top-Up / Non-Punch Net (₹)"].sum())
-                            new_lock_row = {
-                                "Wages_Period": target_ym,
-                                "Status": "PAID_LOCKED",
-                                "Locked_By": f"{user_display_name} ({current_user})",
-                                "Locked_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                "Form_XVII_Total": f17_tot_v,
-                                "Net_Payout_Total": f17_tot_v + np_tot_v,
-                                "Remarks": f"Marked Paid & Locked for {wage_period_str}"
-                            }
-                            upd_lock_df = pd.concat([lock_df, pd.DataFrame([new_lock_row])], ignore_index=True)
-                            if save_fn("payroll_month_locks", upd_lock_df[PAYROLL_LOCK_COLS]):
-                                log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_PAID_LOCKED", f"F17=₹{f17_tot_v:,.0f}, TopUp=₹{np_tot_v:,.0f}")
-                                st.success(f"🔒 {wage_period_str} is now marked PAID & LOCKED!")
-                                st.rerun()
-            else:
-                st.info(f"No attendance or payroll data found for {wage_period_str}.")
+                                st.info("No pending rows selected (rows already posted or set to Ignore).")
 
         # ---------------- TAB 3: SALARY SLIPS & BANK LETTERS ----------------
         with tab_payouts:
