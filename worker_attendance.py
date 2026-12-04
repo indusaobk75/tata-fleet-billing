@@ -92,6 +92,10 @@ FUEL_ALLOWANCE_COLS = [
     "Worker_ID", "Worker_Name", "Division", "Monthly_Fuel_Allowance", "Updated_By", "Updated_At"
 ]
 
+PAYROLL_LOCK_COLS = [
+    "Wages_Period", "Status", "Locked_By", "Locked_At", "Form_XVII_Total", "Net_Payout_Total", "Remarks"
+]
+
 WORKER_MASTER_COLS = [
     "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "Division", "Designation",
     "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
@@ -191,6 +195,30 @@ def _norm_payroll_ymd(val):
     if m2:
         return f"{int(m2.group(3)):04d}-{int(m2.group(2)):02d}-{int(m2.group(1)):02d}"
     return s[:10]
+
+
+def get_locked_periods_map(load_fn):
+    lock_map = {}
+    try:
+        df = load_fn("payroll_month_locks")
+        if df is not None and not df.empty and "Wages_Period" in df.columns and "Status" in df.columns:
+            for _, r in df.iterrows():
+                ym = str(r.get("Wages_Period", "")).strip()
+                st_val = str(r.get("Status", "")).strip().upper()
+                if ym and st_val == "PAID_LOCKED":
+                    lock_map[ym] = {
+                        "Locked_By": str(r.get("Locked_By", "")).strip(),
+                        "Locked_At": str(r.get("Locked_At", "")).strip(),
+                        "Remarks": str(r.get("Remarks", "")).strip()
+                    }
+    except Exception:
+        pass
+    return lock_map
+
+
+def is_date_in_locked_month(date_str, lock_map):
+    ym = _norm_payroll_ymd(date_str)[:7]
+    return bool(ym and ym in (lock_map or {}))
 
 
 def auto_map_excel_columns(df):
@@ -546,7 +574,15 @@ def snap_pdf_row_to_master(raw_wname, raw_fname, w_master_df):
             fuzzy_hits.append((m_wid, m_name, m_fath, m_fcol))
         elif len(m_ncol) >= 6 and (m_ncol in w_col):
             sub_hits.append((m_wid, m_name, m_fath, m_fcol))
-        elif len(m_ncol) >= 8 and all(ch in wf_col for ch in m_ncol) and sum(min(wf_col.count(c), m_ncol.count(c)) for c in set(m_ncol)) >= len(m_ncol) - 1 and (not m_fcol or sum(min(wf_col.count(c), (m_ncol + m_fcol).count(c)) for c in set(m_ncol + m_fcol)) >= len(m_ncol + m_fcol) - 2):
+        elif (
+            len(m_ncol) >= 8
+            and all(ch in wf_col for ch in m_ncol)
+            and sum(min(wf_col.count(c), m_ncol.count(c)) for c in set(m_ncol)) >= len(m_ncol) - 1
+            and (
+                not m_fcol
+                or sum(min(wf_col.count(c), (m_ncol + m_fcol).count(c)) for c in set(m_ncol + m_fcol)) >= len(m_ncol + m_fcol) - 2
+            )
+        ):
             anagram_hits.append((m_wid, m_name, m_fath, m_fcol))
         elif f_col and m_fcol and len(wf_sorted) >= 12 and wf_sorted == "".join(sorted(m_ncol + m_fcol)):
             anagram_hits.append((m_wid, m_name, m_fath, m_fcol))
@@ -1458,7 +1494,7 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
                 effective_present_days = max(total_paid_days, f17_days)
                 eligible_fuel_days = min(float(working_days_in_month), effective_present_days)
                 fuel_allowance_earned = round(min(monthly_fuel_cap, (monthly_fuel_cap / float(working_days_in_month)) * eligible_fuel_days), 0) if (monthly_fuel_cap > 0 and eligible_fuel_days > 0) else 0.0
-                
+
                 punch_gross = round(punch_days * wrate, 0)
                 ot_pay = (wrate / 8.0) * ot_hrs
                 non_punch_gross = round(((non_punch_days + paid_leave_days) * wrate) + ot_pay + fuel_allowance_earned, 0)
@@ -1471,7 +1507,6 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
                     if f17_net > (agreed_net_before_adv - fuel_allowance_earned) and non_punch_days == 0 and paid_leave_days == 0:
                         is_f17_higher = True
                     raw_diff = agreed_net_before_adv - f17_net
-                    # Ignore <= Rs. 2 PF/ESIC paise rounding difference when there are no extra Non-Punch/Leave/OT/Fuel components
                     if 0 < raw_diff <= 2.0 and non_punch_days == 0 and paid_leave_days == 0 and ot_hrs == 0 and fuel_allowance_earned == 0:
                         balance_topup_pool = 0.0
                     else:
@@ -1864,6 +1899,7 @@ def render_attendance_module(
     is_admin = (str(current_role).upper() == "ADMIN")
     allowed_div_list = [] if is_admin else parse_allowed_divisions_list(allowed_division)
     is_div_restricted = (len(allowed_div_list) > 0)
+    locked_periods_map = get_locked_periods_map(load_fn)
 
     # 1. EMPLOYEE ENROLMENT
     if current_view == "➕ Employee Enrolment":
@@ -2435,27 +2471,31 @@ def render_attendance_module(
                         key=f"editor_att_{target_wid}"
                     )
                     if st.button("💾 Save Attendance Changes", type="primary", use_container_width=True, key=f"save_edit_att_{target_wid}"):
-                        full_m_df = load_fn("muster_roll")
-                        for _, erow in edited_emp_df.iterrows():
-                            d_val = str(erow["Date"])
-                            mask = (full_m_df["Worker_ID"].astype(str) == target_wid) & (full_m_df["Date"].astype(str) == d_val)
-                            full_m_df = safe_update_df_rows(
-                                full_m_df,
-                                mask,
-                                {
-                                    "Attendance": str(erow["Attendance"]),
-                                    "Duty_Location": str(erow["Duty_Location"]),
-                                    "OT_Hours": float(erow["OT_Hours"] or 0.0),
-                                    "Remarks": str(erow["Remarks"] or "")
-                                }
-                            )
-                        if save_fn("muster_roll", full_m_df[MUSTER_ROLL_COLS]):
-                            log_attendance_activity(load_fn, save_fn, "PROFILE_EDIT", f"{user_display_name} ({current_user})", "PROFILE_ATT_EDIT", f"Edited {emp_name} ({target_wid})")
-                            for k in list(st.session_state.keys()):
-                                if str(k).startswith("att_state_"):
-                                    del st.session_state[k]
-                            st.success("Attendance updated!")
-                            st.rerun()
+                        locked_hits = [str(erow["Date"]) for _, erow in edited_emp_df.iterrows() if is_date_in_locked_month(str(erow["Date"]), locked_periods_map)]
+                        if locked_hits:
+                            st.error(f"🔒 Cannot edit dates in PAID & LOCKED month(s): {', '.join(sorted(list({x[:7] for x in locked_hits})))}")
+                        else:
+                            full_m_df = load_fn("muster_roll")
+                            for _, erow in edited_emp_df.iterrows():
+                                d_val = str(erow["Date"])
+                                mask = (full_m_df["Worker_ID"].astype(str) == target_wid) & (full_m_df["Date"].astype(str) == d_val)
+                                full_m_df = safe_update_df_rows(
+                                    full_m_df,
+                                    mask,
+                                    {
+                                        "Attendance": str(erow["Attendance"]),
+                                        "Duty_Location": str(erow["Duty_Location"]),
+                                        "OT_Hours": float(erow["OT_Hours"] or 0.0),
+                                        "Remarks": str(erow["Remarks"] or "")
+                                    }
+                                )
+                            if save_fn("muster_roll", full_m_df[MUSTER_ROLL_COLS]):
+                                log_attendance_activity(load_fn, save_fn, "PROFILE_EDIT", f"{user_display_name} ({current_user})", "PROFILE_ATT_EDIT", f"Edited {emp_name} ({target_wid})")
+                                for k in list(st.session_state.keys()):
+                                    if str(k).startswith("att_state_"):
+                                        del st.session_state[k]
+                                st.success("Attendance updated!")
+                                st.rerun()
 
         else:
             st.markdown("#### Employee Master Register & Selective ATM ID Cards")
@@ -2670,11 +2710,12 @@ def render_attendance_module(
             else:
                 div_day_records = pd.DataFrame()
 
+            is_month_locked_daily = is_date_in_locked_month(muster_date_str, locked_periods_map)
             is_date_already_logged = (not div_day_records.empty)
-            supervisor_locked_out = is_date_already_logged and (not is_admin)
+            supervisor_locked_out = is_month_locked_daily or (is_date_already_logged and (not is_admin))
 
             admin_unlock_wo = False
-            if is_admin:
+            if is_admin and not is_month_locked_daily:
                 admin_unlock_wo = st.checkbox(f"🔓 Admin Approval: Unlock Weekly-Off Duty for {muster_date.strftime('%d %b %Y')} ({selected_weekday_name})", value=False, key=f"adm_wo_unlock_{muster_date_str}")
 
             ym_prefix = muster_date.strftime("%Y-%m")
@@ -2683,7 +2724,9 @@ def render_attendance_module(
                 m_dates_sub = m_dates_sub[m_dates_sub["Worker_ID"].astype(str).isin(allowed_wids_set)]
             logged_dates_this_month = sorted(m_dates_sub["Date"].astype(str).unique().tolist()) if not m_dates_sub.empty else []
 
-            if is_date_already_logged:
+            if is_month_locked_daily:
+                st.error(f"🔒 **MONTH PAID & LOCKED ({ym_prefix})** — Attendance for **{muster_date.strftime('%d %b %Y')}** is frozen. Unlock in *Wages, Slips & Bank Letters → Payroll & Reconciliation* (Admin) to edit.")
+            elif is_date_already_logged:
                 sup_by = str(div_day_records.iloc[0].get("Supervisor", "Admin"))
                 p_cnt = len(div_day_records[div_day_records["Attendance"] == "P"])
                 wo_cnt = len(div_day_records[div_day_records["Attendance"] == "WO"])
@@ -2885,10 +2928,13 @@ def render_attendance_module(
                 for _, er in existing_wm.iterrows():
                     existing_by_dt[str(er["Date"])] = er
 
+                is_wm_locked = (wm_ym in locked_periods_map)
                 has_existing_month_logs = len(existing_by_dt) > 0
-                can_edit_wm = is_admin or (not has_existing_month_logs)
+                can_edit_wm = (not is_wm_locked) and (is_admin or (not has_existing_month_logs))
 
-                if has_existing_month_logs and not is_admin:
+                if is_wm_locked:
+                    st.error(f"🔒 **{wm_month} {wm_year} is PAID & LOCKED.** Unlock the month in Payroll to edit.")
+                elif has_existing_month_logs and not is_admin:
                     st.warning("🔒 Existing attendance entries for this worker/month are locked for Supervisors. Contact Admin for edits.")
 
                 cal_rows = []
@@ -2977,6 +3023,7 @@ def render_attendance_module(
             bm_m_num = list(calendar.month_name).index(bm_month)
             bm_ym = f"{bm_year}-{bm_m_num:02d}"
             bm_days = calendar.monthrange(bm_year, bm_m_num)[1]
+            is_bm_locked = (bm_ym in locked_periods_map)
 
             bm_workers = active_workers_all.copy()
             if bm_div not in ["All Divisions", "All Assigned Departments"]:
@@ -3016,61 +3063,64 @@ def render_attendance_module(
                 )
 
             st.markdown("---")
-            up_att_xl = st.file_uploader("Upload Completed Monthly Attendance Sheet (XLSX / CSV)", type=["xlsx", "csv"], key="bm_xl_uploader")
-            if up_att_xl:
-                up_df = pd.read_csv(up_att_xl, dtype=str) if up_att_xl.name.lower().endswith(".csv") else pd.ExcelFile(up_att_xl).parse(0, dtype=str)
-                up_df.columns = [str(c).strip() for c in up_df.columns]
-                st.dataframe(up_df.head(8), use_container_width=True, hide_index=True)
+            if is_bm_locked:
+                st.error(f"🔒 **{bm_month} {bm_year} is PAID & LOCKED.** Bulk import is disabled for locked months.")
+            else:
+                up_att_xl = st.file_uploader("Upload Completed Monthly Attendance Sheet (XLSX / CSV)", type=["xlsx", "csv"], key="bm_xl_uploader")
+                if up_att_xl:
+                    up_df = pd.read_csv(up_att_xl, dtype=str) if up_att_xl.name.lower().endswith(".csv") else pd.ExcelFile(up_att_xl).parse(0, dtype=str)
+                    up_df.columns = [str(c).strip() for c in up_df.columns]
+                    st.dataframe(up_df.head(8), use_container_width=True, hide_index=True)
 
-                if st.button(f"🚀 Import & Save {bm_month} {bm_year} Monthly Attendance", type="primary", use_container_width=True, key="btn_commit_bm_xl"):
-                    w_lookup_bm = {str(r["Worker_ID"]).strip(): r for _, r in active_workers_all.iterrows()}
-                    imported_recs = []
-                    target_wids_bm = set()
+                    if st.button(f"🚀 Import & Save {bm_month} {bm_year} Monthly Attendance", type="primary", use_container_width=True, key="btn_commit_bm_xl"):
+                        w_lookup_bm = {str(r["Worker_ID"]).strip(): r for _, r in active_workers_all.iterrows()}
+                        imported_recs = []
+                        target_wids_bm = set()
 
-                    for _, ur in up_df.iterrows():
-                        wid_u = clean_excel_cell(ur.get("Worker_ID", "")).upper()
-                        if not wid_u or wid_u not in w_lookup_bm:
-                            continue
-                        w_info = w_lookup_bm[wid_u]
-                        target_wids_bm.add(wid_u)
-                        p_type_u = normalize_duty_type(ur.get("Punch_Type", "Punch"))
-
-                        for d_i in range(1, bm_days + 1):
-                            col_k = f"{d_i:02d}" if f"{d_i:02d}" in up_df.columns else (str(d_i) if str(d_i) in up_df.columns else None)
-                            if not col_k:
+                        for _, ur in up_df.iterrows():
+                            wid_u = clean_excel_cell(ur.get("Worker_ID", "")).upper()
+                            if not wid_u or wid_u not in w_lookup_bm:
                                 continue
-                            att_code = clean_excel_cell(ur.get(col_k, "")).upper()
-                            if att_code not in ["P", "HD", "L", "A", "WO"]:
-                                continue
-                            dt_s = f"{bm_ym}-{d_i:02d}"
-                            imported_recs.append({
-                                "Date": dt_s,
-                                "Worker_ID": wid_u,
-                                "Worker_Name": str(w_info["Full_Name"]),
-                                "Division": str(w_info["Division"]),
-                                "Attendance": att_code,
-                                "OT_Hours": 0.0,
-                                "Duty_Location": p_type_u,
-                                "Advance_Amount": 0.0,
-                                "Payment_Mode": "Cash",
-                                "Supervisor": current_user,
-                                "Remarks": "Bulk Monthly Excel Upload"
-                            })
+                            w_info = w_lookup_bm[wid_u]
+                            target_wids_bm.add(wid_u)
+                            p_type_u = normalize_duty_type(ur.get("Punch_Type", "Punch"))
 
-                    if imported_recs:
-                        all_m = load_fn("muster_roll")
-                        if not all_m.empty and "Date" in all_m.columns and "Worker_ID" in all_m.columns:
-                            all_m = all_m[~((all_m["Worker_ID"].astype(str).isin(target_wids_bm)) & (all_m["Date"].astype(str).str.startswith(bm_ym)))]
-                        updated_m = pd.concat([all_m, pd.DataFrame(imported_recs)], ignore_index=True)
-                        if save_fn("muster_roll", updated_m[MUSTER_ROLL_COLS]):
-                            log_attendance_activity(load_fn, save_fn, bm_ym, f"{user_display_name} ({current_user})", "BULK_MONTH_EXCEL", f"Imported {len(target_wids_bm)} workers for {bm_ym}")
-                            for k in list(st.session_state.keys()):
-                                if str(k).startswith("att_state_"):
-                                    del st.session_state[k]
-                            st.success(f"Imported attendance for **{len(target_wids_bm)} workers** ({bm_month} {bm_year})!")
-                            st.rerun()
-                    else:
-                        st.error("No matching active Worker_IDs or valid attendance codes (P, HD, L, A, WO) found in uploaded file.")
+                            for d_i in range(1, bm_days + 1):
+                                col_k = f"{d_i:02d}" if f"{d_i:02d}" in up_df.columns else (str(d_i) if str(d_i) in up_df.columns else None)
+                                if not col_k:
+                                    continue
+                                att_code = clean_excel_cell(ur.get(col_k, "")).upper()
+                                if att_code not in ["P", "HD", "L", "A", "WO"]:
+                                    continue
+                                dt_s = f"{bm_ym}-{d_i:02d}"
+                                imported_recs.append({
+                                    "Date": dt_s,
+                                    "Worker_ID": wid_u,
+                                    "Worker_Name": str(w_info["Full_Name"]),
+                                    "Division": str(w_info["Division"]),
+                                    "Attendance": att_code,
+                                    "OT_Hours": 0.0,
+                                    "Duty_Location": p_type_u,
+                                    "Advance_Amount": 0.0,
+                                    "Payment_Mode": "Cash",
+                                    "Supervisor": current_user,
+                                    "Remarks": "Bulk Monthly Excel Upload"
+                                })
+
+                        if imported_recs:
+                            all_m = load_fn("muster_roll")
+                            if not all_m.empty and "Date" in all_m.columns and "Worker_ID" in all_m.columns:
+                                all_m = all_m[~((all_m["Worker_ID"].astype(str).isin(target_wids_bm)) & (all_m["Date"].astype(str).str.startswith(bm_ym)))]
+                            updated_m = pd.concat([all_m, pd.DataFrame(imported_recs)], ignore_index=True)
+                            if save_fn("muster_roll", updated_m[MUSTER_ROLL_COLS]):
+                                log_attendance_activity(load_fn, save_fn, bm_ym, f"{user_display_name} ({current_user})", "BULK_MONTH_EXCEL", f"Imported {len(target_wids_bm)} workers for {bm_ym}")
+                                for k in list(st.session_state.keys()):
+                                    if str(k).startswith("att_state_"):
+                                        del st.session_state[k]
+                                st.success(f"Imported attendance for **{len(target_wids_bm)} workers** ({bm_month} {bm_year})!")
+                                st.rerun()
+                        else:
+                            st.error("No matching active Worker_IDs or valid attendance codes (P, HD, L, A, WO) found in uploaded file.")
 
     # 5. MONTHLY ATTENDANCE MATRIX (ADMIN EDITABLE DROPDOWNS)
     elif current_view == "Monthly Attendance Matrix":
@@ -3103,6 +3153,10 @@ def render_attendance_module(
         m_num = list(calendar.month_name).index(mat_month)
         ym_str = f"{mat_year}-{m_num:02d}"
         days_cnt = calendar.monthrange(mat_year, m_num)[1]
+        is_mat_locked = (ym_str in locked_periods_map)
+
+        if is_mat_locked:
+            st.error(f"🔒 **{mat_month} {mat_year} is PAID & LOCKED.** Matrix editing is frozen.")
 
         if muster_df.empty or "Date" not in muster_df.columns:
             st.info(f"No attendance data recorded for {mat_month} {mat_year}.")
@@ -3172,7 +3226,7 @@ def render_attendance_module(
 
         matrix_df = pd.DataFrame(matrix_rows)
 
-        if is_admin:
+        if is_admin and not is_mat_locked:
             st.caption("✏️ **Admin Direct Edit Mode:** Click any date cell (`01`–`31`) to change attendance status (`P`, `HD`, `L`, `A`, `WO`, or blank) or adjust `OT Hrs`, then click **Save Matrix Changes**.")
             day_col_names = [f"{d_i:02d}" for d_i in range(1, days_cnt + 1)]
             read_only_cols = ["Worker ID", "Employee Name", "Father/Husband", "Category", "Designation", "Department", "Punch Days", "Non-Punch Days", "Paid Leave", "Total Days"]
@@ -3392,8 +3446,11 @@ def render_attendance_module(
                 ppe_rem = st.text_input("Remarks / Condition Note", placeholder="e.g. Site layout work / Lost on site", key="ppe_rem").strip()
 
                 if st.button("💾 Confirm & Issue Item", type="primary", use_container_width=True):
+                    iss_date_str = iss_date.strftime("%Y-%m-%d")
                     if is_creating_new_item and not sel_item:
                         st.error("Please type the name of the new item / tool.")
+                    elif rec_amount > 0 and is_date_in_locked_month(iss_date_str, locked_periods_map):
+                        st.error(f"🔒 {iss_date_str[:7]} is PAID & LOCKED. Choose an open month date for wage recovery.")
                     elif iss_mode.startswith("DAMAGED") and not old_returned and not ppe_rem:
                         st.error("Please confirm old item return or enter a damage justification remark.")
                     elif (not is_eligible_free) and iss_mode.startswith("FREE") and (not is_admin):
@@ -3410,7 +3467,6 @@ def render_attendance_module(
                             upd_pol_df = pd.concat([ppe_policy_df, pd.DataFrame([new_pol_row])], ignore_index=True)
                             save_fn("ppe_policy_master", upd_pol_df[PPE_POLICY_COLS])
 
-                        iss_date_str = iss_date.strftime("%Y-%m-%d")
                         new_ppe_row = {
                             "Issue_ID": f"PPE-{int(time.time())}",
                             "Issue_Date": iss_date_str,
@@ -3512,16 +3568,20 @@ def render_attendance_module(
                         a_mode = st.selectbox("Category / Mode", ["Cash", "Online UPI", "Bank Transfer", "Fuel Advance", "PPE/Tools", "Theft / Loss Recovery"])
                         a_rem = st.text_input("Remarks").strip()
                         if st.form_submit_button("Record Transaction", type="primary", use_container_width=True):
-                            w_id, w_name, w_div = worker_options[sel_w]
-                            new_adv = {
-                                "Txn_ID": f"ADV-{int(time.time())}", "Date": a_date.strftime("%Y-%m-%d"),
-                                "Worker_ID": w_id, "Worker_Name": w_name, "Division": w_div,
-                                "Amount": a_amt, "Payment_Mode": a_mode, "Supervisor": current_user, "Remarks": a_rem
-                            }
-                            updated_adv = pd.concat([adv_history, pd.DataFrame([new_adv])], ignore_index=True)
-                            if save_fn("worker_advances", updated_adv[ADVANCE_LOG_COLS]):
-                                st.success("Transaction recorded.")
-                                st.rerun()
+                            a_dt_str = a_date.strftime("%Y-%m-%d")
+                            if is_date_in_locked_month(a_dt_str, locked_periods_map):
+                                st.error(f"🔒 {a_dt_str[:7]} is PAID & LOCKED. Please select a date in an open month.")
+                            else:
+                                w_id, w_name, w_div = worker_options[sel_w]
+                                new_adv = {
+                                    "Txn_ID": f"ADV-{int(time.time())}", "Date": a_dt_str,
+                                    "Worker_ID": w_id, "Worker_Name": w_name, "Division": w_div,
+                                    "Amount": a_amt, "Payment_Mode": a_mode, "Supervisor": current_user, "Remarks": a_rem
+                                }
+                                updated_adv = pd.concat([adv_history, pd.DataFrame([new_adv])], ignore_index=True)
+                                if save_fn("worker_advances", updated_adv[ADVANCE_LOG_COLS]):
+                                    st.success("Transaction recorded.")
+                                    st.rerun()
 
             st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
 
@@ -3608,7 +3668,9 @@ def render_attendance_module(
                     st.caption(f"Total Recovery Allocated: **₹{tot_assigned:,.0f}** across **{cnt_sel} workers**")
 
                     if st.button("💾 Post Shared Recovery to Advance Ledger", type="primary", use_container_width=True, key="btn_post_theft_rec"):
-                        if not th_item:
+                        if is_date_in_locked_month(th_date_str, locked_periods_map):
+                            st.error(f"🔒 {th_date_str[:7]} is PAID & LOCKED. Select an incident date in an open month.")
+                        elif not th_item:
                             st.error("Please enter the stolen/lost item description.")
                         elif tot_assigned <= 0:
                             st.error("Total recovery amount must be greater than ₹0.")
@@ -3686,6 +3748,9 @@ def render_attendance_module(
         target_ym = f"{sel_year}-{month_num:02d}"
         wage_period_str = f"{sel_month[:3].upper()}-{sel_year}"
         target_short = f"{sel_month[:3].lower()}-{str(sel_year)[-2:]}"
+
+        is_cur_month_locked = (target_ym in locked_periods_map)
+        lock_info = locked_periods_map.get(target_ym, {})
 
         def period_matches(val):
             s = str(val).strip().lower()
@@ -3786,180 +3851,185 @@ def render_attendance_module(
                     })
 
         # CLEAN 4-TAB ORGANIZED WORKSPACE
+        lock_tag_tab = " • 🔒 PAID" if is_cur_month_locked else ""
         sync_badge = f"XVI {'✅' if is_f16_uploaded_for_month else '⚠️'} | XVII {'✅' if is_f17_saved else '⚠️'}"
         tab_sync, tab_recon, tab_payouts, tab_fuel = st.tabs([
             f"📥 1. Form XVI & XVII Sync ({sync_badge})",
-            f"📊 2. Payroll & Reconciliation ({len(recon_rows)})",
+            f"📊 2. Payroll & Reconciliation ({len(recon_rows)}{lock_tag_tab})",
             "🧾 3. Salary Slips & Bank Letters",
             f"⛽ 4. Fuel Allowance ({len(fuel_map)})"
         ])
 
         # ---------------- TAB 1: FORM XVI & FORM XVII SYNC ----------------
         with tab_sync:
+            if is_cur_month_locked:
+                st.error(f"🔒 **{wage_period_str} is PAID & LOCKED.** Form XVI and Form XVII imports are frozen. Unlock the month in Tab 2 (Admin) if re-sync is required.")
+
             with st.container(border=True):
                 st.markdown(f"###### Step 1: Import Tata Steel FORM XVI (Biometric Muster Roll — {wage_period_str})")
                 st.caption("Reads exact date columns (28/30/31 days), counts only P/FLP/NH/HD (ignores O/Ab/blank), upgrades Non-Punch → Punch, and auto-downgrades unverified Punch → Non-Punch.")
-                xvi_file = st.file_uploader("Upload Tata Steel Form XVI (PDF / CSV / XLSX)", type=["pdf", "csv", "xlsx"], key="f16_uploader")
-                if xvi_file:
-                    parsed_16 = parse_tata_form_xvi_file(xvi_file, target_ym)
-                    if parsed_16.empty:
-                        st.error("Unable to parse active worker punch records from this Form XVI file.")
-                    else:
-                        full_w_all = load_fn("worker_master")
-                        resolved_f16_wids = {}
-                        ambiguous_f16_rows = []
-
-                        for idx16, r16 in parsed_16.iterrows():
-                            snapped_wid, clean_wn, clean_fn = snap_pdf_row_to_master(
-                                r16["Worker_Name"],
-                                r16.get("Father_Husband_Name", ""),
-                                full_w_all
-                            )
-                            parsed_16.at[idx16, "Worker_Name"] = clean_wn
-                            parsed_16.at[idx16, "Father_Husband_Name"] = clean_fn
-
-                            same_in_pdf = len(parsed_16[parsed_16["Worker_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn)])
-                            if snapped_wid and same_in_pdf == 1:
-                                resolved_f16_wids[idx16] = snapped_wid
-                            else:
-                                wm_hits = full_w_all[full_w_all["Full_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn)] if not full_w_all.empty else pd.DataFrame()
-                                if len(wm_hits) > 1 or same_in_pdf > 1:
-                                    ambiguous_f16_rows.append((idx16, parsed_16.loc[idx16], wm_hits if not wm_hits.empty else full_w_all))
-                                else:
-                                    resolved_f16_wids[idx16] = snapped_wid
-
-                        st.success(f"Extracted {len(parsed_16)} active workers • Total Certified Days: {parsed_16['Punch_Days_Count'].sum():.0f}")
-
-                        if ambiguous_f16_rows:
-                            st.warning(f"⚠️ **Duplicate / Unmatched Name Resolver ({len(ambiguous_f16_rows)} Records):** Confirm exact Worker ID below:")
-                            for idx16, r16, cand_df in ambiguous_f16_rows:
-                                opt_map = {"-- Skip / Unmapped --": ""}
-                                for _, cw in cand_df.iterrows():
-                                    f_lbl = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
-                                    opt_map[f"{cw['Worker_ID']} — {cw['Full_Name']}{f_lbl} ({cw['Designation']})"] = str(cw["Worker_ID"])
-                                chosen_opt = st.selectbox(
-                                    f"PDF Row: **{r16['Worker_Name']}** | Father/Husband: **{r16.get('Father_Husband_Name') or 'N/A'}** | Days: **{r16['Punch_Days_Count']:.0f}**",
-                                    list(opt_map.keys()),
-                                    key=f"f16_dup_res_{idx16}"
-                                )
-                                resolved_f16_wids[idx16] = opt_map[chosen_opt]
-
-                        st.dataframe(parsed_16[["Worker_Name", "Father_Husband_Name", "Punch_Days_Count"]].head(10), use_container_width=True, hide_index=True)
-
-                        if st.button("🔄 Sync Form XVI & Auto-Correct Muster Roll", type="primary", use_container_width=True):
-                            full_m_all = load_fn("muster_roll")
-                            if not full_m_all.empty:
-                                if "Duty_Location" in full_m_all.columns:
-                                    full_m_all["Duty_Location"] = full_m_all["Duty_Location"].apply(normalize_duty_type)
-                                if "Date" in full_m_all.columns:
-                                    full_m_all["Date"] = full_m_all["Date"].apply(_norm_payroll_ymd)
-
-                            f16_rows_to_save = []
-                            upgraded_to_punch_cnt = 0
-                            downgraded_to_nonpunch_cnt = 0
-                            synced_worker_dates = {}
-                            synced_worker_counts = {}
+                if not is_cur_month_locked:
+                    xvi_file = st.file_uploader("Upload Tata Steel Form XVI (PDF / CSV / XLSX)", type=["pdf", "csv", "xlsx"], key="f16_uploader")
+                    if xvi_file:
+                        parsed_16 = parse_tata_form_xvi_file(xvi_file, target_ym)
+                        if parsed_16.empty:
+                            st.error("Unable to parse active worker punch records from this Form XVI file.")
+                        else:
+                            full_w_all = load_fn("worker_master")
+                            resolved_f16_wids = {}
+                            ambiguous_f16_rows = []
 
                             for idx16, r16 in parsed_16.iterrows():
-                                wn_up = normalize_name_key(r16["Worker_Name"])
-                                fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
-                                p_dates = [_norm_payroll_ymd(d) for d in str(r16["Punch_Dates_List"]).split(",") if _norm_payroll_ymd(d)]
-                                matched_wid = resolved_f16_wids.get(idx16, "")
-                                p_cnt_16 = float(r16["Punch_Days_Count"])
+                                snapped_wid, clean_wn, clean_fn = snap_pdf_row_to_master(
+                                    r16["Worker_Name"],
+                                    r16.get("Father_Husband_Name", ""),
+                                    full_w_all
+                                )
+                                parsed_16.at[idx16, "Worker_Name"] = clean_wn
+                                parsed_16.at[idx16, "Father_Husband_Name"] = clean_fn
 
-                                f16_rows_to_save.append({
-                                    "Wages_Period": target_ym,
-                                    "Worker_ID": matched_wid,
-                                    "Worker_Name": wn_up,
-                                    "Father_Husband_Name": fn_up,
-                                    "Punch_Days_Count": p_cnt_16,
-                                    "Punch_Dates_List": ",".join(p_dates),
-                                    "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                                })
+                                same_in_pdf = len(parsed_16[parsed_16["Worker_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn)])
+                                if snapped_wid and same_in_pdf == 1:
+                                    resolved_f16_wids[idx16] = snapped_wid
+                                else:
+                                    wm_hits = full_w_all[full_w_all["Full_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn)] if not full_w_all.empty else pd.DataFrame()
+                                    if len(wm_hits) > 1 or same_in_pdf > 1:
+                                        ambiguous_f16_rows.append((idx16, parsed_16.loc[idx16], wm_hits if not wm_hits.empty else full_w_all))
+                                    else:
+                                        resolved_f16_wids[idx16] = snapped_wid
 
-                                if matched_wid:
-                                    synced_worker_dates.setdefault(matched_wid, set()).update(p_dates)
-                                    synced_worker_counts[matched_wid] = synced_worker_counts.get(matched_wid, 0.0) + p_cnt_16
+                            st.success(f"Extracted {len(parsed_16)} active workers • Total Certified Days: {parsed_16['Punch_Days_Count'].sum():.0f}")
 
-                            if not full_m_all.empty and "Worker_ID" in full_m_all.columns and "Date" in full_m_all.columns:
-                                full_m_all["_wid_clean"] = full_m_all["Worker_ID"].astype(str).str.strip()
-
-                                for m_wid, valid_p_dates in synced_worker_dates.items():
-                                    if valid_p_dates:
-                                        mask_up = (
-                                            (full_m_all["_wid_clean"] == m_wid) &
-                                            (full_m_all["Date"].isin(valid_p_dates)) &
-                                            (full_m_all["Duty_Location"] == "Non-Punch")
-                                        )
-                                        up_n = int(mask_up.sum())
-                                        if up_n > 0:
-                                            full_m_all = safe_update_df_rows(
-                                                full_m_all,
-                                                mask_up,
-                                                {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI"}
-                                            )
-                                            upgraded_to_punch_cnt += up_n
-
-                                for m_wid, target_p_days in synced_worker_counts.items():
-                                    cur_p_mask = (
-                                        (full_m_all["_wid_clean"] == m_wid) &
-                                        (full_m_all["Date"].str.startswith(target_ym)) &
-                                        (full_m_all["Duty_Location"] == "Punch") &
-                                        (full_m_all["Attendance"].isin(["P", "HD"]))
+                            if ambiguous_f16_rows:
+                                st.warning(f"⚠️ **Duplicate / Unmatched Name Resolver ({len(ambiguous_f16_rows)} Records):** Confirm exact Worker ID below:")
+                                for idx16, r16, cand_df in ambiguous_f16_rows:
+                                    opt_map = {"-- Skip / Unmapped --": ""}
+                                    for _, cw in cand_df.iterrows():
+                                        f_lbl = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
+                                        opt_map[f"{cw['Worker_ID']} — {cw['Full_Name']}{f_lbl} ({cw['Designation']})"] = str(cw["Worker_ID"])
+                                    chosen_opt = st.selectbox(
+                                        f"PDF Row: **{r16['Worker_Name']}** | Father/Husband: **{r16.get('Father_Husband_Name') or 'N/A'}** | Days: **{r16['Punch_Days_Count']:.0f}**",
+                                        list(opt_map.keys()),
+                                        key=f"f16_dup_res_{idx16}"
                                     )
-                                    cur_p_cnt = float(len(full_m_all[cur_p_mask & (full_m_all["Attendance"] == "P")])) + (0.5 * float(len(full_m_all[cur_p_mask & (full_m_all["Attendance"] == "HD")])))
-                                    deficit = target_p_days - cur_p_cnt
-                                    if deficit > 0.1:
-                                        np_cand_idx = full_m_all[
-                                            (full_m_all["_wid_clean"] == m_wid) &
-                                            (full_m_all["Date"].str.startswith(target_ym)) &
-                                            (full_m_all["Duty_Location"] == "Non-Punch") &
-                                            (full_m_all["Attendance"].isin(["P", "HD"]))
-                                        ].index.tolist()
-                                        take_n = min(len(np_cand_idx), int(round(deficit)))
-                                        if take_n > 0:
-                                            chosen_idx = np_cand_idx[:take_n]
-                                            mask_def = full_m_all.index.isin(chosen_idx)
-                                            full_m_all = safe_update_df_rows(
-                                                full_m_all,
-                                                mask_def,
-                                                {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI Count"}
-                                            )
-                                            upgraded_to_punch_cnt += take_n
+                                    resolved_f16_wids[idx16] = opt_map[chosen_opt]
 
-                                for _, wr in w_master.iterrows():
-                                    chk_wid = str(wr["Worker_ID"]).strip()
-                                    valid_dates_for_w = synced_worker_dates.get(chk_wid, set())
-                                    if valid_dates_for_w:
-                                        mask_down = (
-                                            (full_m_all["_wid_clean"] == chk_wid) &
+                            st.dataframe(parsed_16[["Worker_Name", "Father_Husband_Name", "Punch_Days_Count"]].head(10), use_container_width=True, hide_index=True)
+
+                            if st.button("🔄 Sync Form XVI & Auto-Correct Muster Roll", type="primary", use_container_width=True):
+                                full_m_all = load_fn("muster_roll")
+                                if not full_m_all.empty:
+                                    if "Duty_Location" in full_m_all.columns:
+                                        full_m_all["Duty_Location"] = full_m_all["Duty_Location"].apply(normalize_duty_type)
+                                    if "Date" in full_m_all.columns:
+                                        full_m_all["Date"] = full_m_all["Date"].apply(_norm_payroll_ymd)
+
+                                f16_rows_to_save = []
+                                upgraded_to_punch_cnt = 0
+                                downgraded_to_nonpunch_cnt = 0
+                                synced_worker_dates = {}
+                                synced_worker_counts = {}
+
+                                for idx16, r16 in parsed_16.iterrows():
+                                    wn_up = normalize_name_key(r16["Worker_Name"])
+                                    fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
+                                    p_dates = [_norm_payroll_ymd(d) for d in str(r16["Punch_Dates_List"]).split(",") if _norm_payroll_ymd(d)]
+                                    matched_wid = resolved_f16_wids.get(idx16, "")
+                                    p_cnt_16 = float(r16["Punch_Days_Count"])
+
+                                    f16_rows_to_save.append({
+                                        "Wages_Period": target_ym,
+                                        "Worker_ID": matched_wid,
+                                        "Worker_Name": wn_up,
+                                        "Father_Husband_Name": fn_up,
+                                        "Punch_Days_Count": p_cnt_16,
+                                        "Punch_Dates_List": ",".join(p_dates),
+                                        "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                    })
+
+                                    if matched_wid:
+                                        synced_worker_dates.setdefault(matched_wid, set()).update(p_dates)
+                                        synced_worker_counts[matched_wid] = synced_worker_counts.get(matched_wid, 0.0) + p_cnt_16
+
+                                if not full_m_all.empty and "Worker_ID" in full_m_all.columns and "Date" in full_m_all.columns:
+                                    full_m_all["_wid_clean"] = full_m_all["Worker_ID"].astype(str).str.strip()
+
+                                    for m_wid, valid_p_dates in synced_worker_dates.items():
+                                        if valid_p_dates:
+                                            mask_up = (
+                                                (full_m_all["_wid_clean"] == m_wid) &
+                                                (full_m_all["Date"].isin(valid_p_dates)) &
+                                                (full_m_all["Duty_Location"] == "Non-Punch")
+                                            )
+                                            up_n = int(mask_up.sum())
+                                            if up_n > 0:
+                                                full_m_all = safe_update_df_rows(
+                                                    full_m_all,
+                                                    mask_up,
+                                                    {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI"}
+                                                )
+                                                upgraded_to_punch_cnt += up_n
+
+                                    for m_wid, target_p_days in synced_worker_counts.items():
+                                        cur_p_mask = (
+                                            (full_m_all["_wid_clean"] == m_wid) &
                                             (full_m_all["Date"].str.startswith(target_ym)) &
                                             (full_m_all["Duty_Location"] == "Punch") &
-                                            (~full_m_all["Date"].isin(valid_dates_for_w))
+                                            (full_m_all["Attendance"].isin(["P", "HD"]))
                                         )
-                                        down_n = int(mask_down.sum())
-                                        if down_n > 0:
-                                            full_m_all = safe_update_df_rows(
-                                                full_m_all,
-                                                mask_down,
-                                                {"Duty_Location": "Non-Punch", "Remarks": "Auto-Converted to Non-Punch (Absent in Form XVI)"}
+                                        cur_p_cnt = float(len(full_m_all[cur_p_mask & (full_m_all["Attendance"] == "P")])) + (0.5 * float(len(full_m_all[cur_p_mask & (full_m_all["Attendance"] == "HD")])))
+                                        deficit = target_p_days - cur_p_cnt
+                                        if deficit > 0.1:
+                                            np_cand_idx = full_m_all[
+                                                (full_m_all["_wid_clean"] == m_wid) &
+                                                (full_m_all["Date"].str.startswith(target_ym)) &
+                                                (full_m_all["Duty_Location"] == "Non-Punch") &
+                                                (full_m_all["Attendance"].isin(["P", "HD"]))
+                                            ].index.tolist()
+                                            take_n = min(len(np_cand_idx), int(round(deficit)))
+                                            if take_n > 0:
+                                                chosen_idx = np_cand_idx[:take_n]
+                                                mask_def = full_m_all.index.isin(chosen_idx)
+                                                full_m_all = safe_update_df_rows(
+                                                    full_m_all,
+                                                    mask_def,
+                                                    {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI Count"}
+                                                )
+                                                upgraded_to_punch_cnt += take_n
+
+                                    for _, wr in w_master.iterrows():
+                                        chk_wid = str(wr["Worker_ID"]).strip()
+                                        valid_dates_for_w = synced_worker_dates.get(chk_wid, set())
+                                        if valid_dates_for_w:
+                                            mask_down = (
+                                                (full_m_all["_wid_clean"] == chk_wid) &
+                                                (full_m_all["Date"].str.startswith(target_ym)) &
+                                                (full_m_all["Duty_Location"] == "Punch") &
+                                                (~full_m_all["Date"].isin(valid_dates_for_w))
                                             )
-                                            downgraded_to_nonpunch_cnt += down_n
+                                            down_n = int(mask_down.sum())
+                                            if down_n > 0:
+                                                full_m_all = safe_update_df_rows(
+                                                    full_m_all,
+                                                    mask_down,
+                                                    {"Duty_Location": "Non-Punch", "Remarks": "Auto-Converted to Non-Punch (Absent in Form XVI)"}
+                                                )
+                                                downgraded_to_nonpunch_cnt += down_n
 
-                                full_m_all = full_m_all.drop(columns=["_wid_clean"], errors="ignore")
+                                    full_m_all = full_m_all.drop(columns=["_wid_clean"], errors="ignore")
 
-                            if upgraded_to_punch_cnt > 0 or downgraded_to_nonpunch_cnt > 0:
-                                save_fn("muster_roll", full_m_all[MUSTER_ROLL_COLS])
+                                if upgraded_to_punch_cnt > 0 or downgraded_to_nonpunch_cnt > 0:
+                                    save_fn("muster_roll", full_m_all[MUSTER_ROLL_COLS])
 
-                            other_f16 = f16_df[~f16_df["Wages_Period"].apply(period_matches)].copy() if (not f16_df.empty and "Wages_Period" in f16_df.columns) else pd.DataFrame(columns=TATA_FORM_XVI_COLS)
-                            final_f16 = pd.concat([other_f16, pd.DataFrame(f16_rows_to_save)], ignore_index=True)
+                                other_f16 = f16_df[~f16_df["Wages_Period"].apply(period_matches)].copy() if (not f16_df.empty and "Wages_Period" in f16_df.columns) else pd.DataFrame(columns=TATA_FORM_XVI_COLS)
+                                final_f16 = pd.concat([other_f16, pd.DataFrame(f16_rows_to_save)], ignore_index=True)
 
-                            if save_fn("tata_form_xvi", final_f16[TATA_FORM_XVI_COLS]):
-                                st.success(
-                                    f"Synced {wage_period_str}! Upgraded {upgraded_to_punch_cnt} 'Non-Punch' → 'Punch' | "
-                                    f"Converted {downgraded_to_nonpunch_cnt} unverified 'Punch' → 'Non-Punch'."
-                                )
-                                st.rerun()
+                                if save_fn("tata_form_xvi", final_f16[TATA_FORM_XVI_COLS]):
+                                    st.success(
+                                        f"Synced {wage_period_str}! Upgraded {upgraded_to_punch_cnt} 'Non-Punch' → 'Punch' | "
+                                        f"Converted {downgraded_to_nonpunch_cnt} unverified 'Punch' → 'Non-Punch'."
+                                    )
+                                    st.rerun()
 
             if is_f16_uploaded_for_month:
                 with st.expander(f"🔍 View Form XVI Biometric Audit Report ({len(f16_month_df)} Records)", expanded=False):
@@ -4040,7 +4110,7 @@ def render_attendance_module(
                     with st.expander(f"📋 View Saved Form XVII Records ({saved_cnt_17} Workers)", expanded=False):
                         disp_17_cols = [c for c in ["Worker_ID", "Worker_Name", "Register_Sl_No", "Approved_Days", "Net_Amount_Paid", "Uploaded_At"] if c in f17_month_saved.columns]
                         st.dataframe(f17_month_saved[disp_17_cols], use_container_width=True, hide_index=True)
-                        if is_admin and st.button(f"🗑️ Clear {wage_period_str} Form XVII Data", type="secondary", key=f"clr_f17_{target_ym}"):
+                        if is_admin and not is_cur_month_locked and st.button(f"🗑️ Clear {wage_period_str} Form XVII Data", type="secondary", key=f"clr_f17_{target_ym}"):
                             rem_tata = tata_df[~tata_df["Wages_Period"].apply(period_matches)].copy()
                             if rem_tata.empty:
                                 rem_tata = pd.DataFrame([{
@@ -4052,175 +4122,198 @@ def render_attendance_module(
                                 st.success(f"Cleared Form XVII data for {wage_period_str}.")
                                 st.rerun()
 
-                if not is_f16_uploaded_for_month:
-                    st.info("Upload and sync Form XVI in Step 1 above first.")
-                else:
-                    xvii_file = st.file_uploader("Upload Form XVII (PDF / CSV / XLSX)", type=["pdf", "csv", "xlsx"], key="f17_uploader")
-                    if xvii_file:
-                        x_df = pd.DataFrame()
-                        if xvii_file.name.lower().endswith(".pdf"):
-                            x_df = parse_tata_form_xvii_pdf(xvii_file)
-                        elif xvii_file.name.lower().endswith(".csv"):
-                            x_df = pd.read_csv(xvii_file, dtype=str)
-                            x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
-                        else:
-                            xl = pd.ExcelFile(xvii_file)
-                            target_sheet = xl.sheet_names[0]
-                            for s_name in xl.sheet_names:
-                                temp_df = xl.parse(s_name, nrows=2)
-                                clean_cols = [str(c).strip().replace(" ", "_") for c in temp_df.columns]
-                                if "Net_Amount_Paid" in clean_cols or "Net_Amount" in clean_cols:
-                                    target_sheet = s_name
-                                    break
-                            x_df = xl.parse(target_sheet, dtype=str)
-                            x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
+                if not is_cur_month_locked:
+                    if not is_f16_uploaded_for_month:
+                        st.info("Upload and sync Form XVI in Step 1 above first.")
+                    else:
+                        xvii_file = st.file_uploader("Upload Form XVII (PDF / CSV / XLSX)", type=["pdf", "csv", "xlsx"], key="f17_uploader")
+                        if xvii_file:
+                            x_df = pd.DataFrame()
+                            if xvii_file.name.lower().endswith(".pdf"):
+                                x_df = parse_tata_form_xvii_pdf(xvii_file)
+                            elif xvii_file.name.lower().endswith(".csv"):
+                                x_df = pd.read_csv(xvii_file, dtype=str)
+                                x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
+                            else:
+                                xl = pd.ExcelFile(xvii_file)
+                                target_sheet = xl.sheet_names[0]
+                                for s_name in xl.sheet_names:
+                                    temp_df = xl.parse(s_name, nrows=2)
+                                    clean_cols = [str(c).strip().replace(" ", "_") for c in temp_df.columns]
+                                    if "Net_Amount_Paid" in clean_cols or "Net_Amount" in clean_cols:
+                                        target_sheet = s_name
+                                        break
+                                x_df = xl.parse(target_sheet, dtype=str)
+                                x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
 
-                        if x_df.empty or ("Net_Amount_Paid" not in x_df.columns and "Net_Amount" not in x_df.columns):
-                            st.error("Unable to extract wage records from this Form XVII file. Please verify the file format.")
-                        else:
-                            net_col = "Net_Amount_Paid" if "Net_Amount_Paid" in x_df.columns else "Net_Amount"
-                            name_col_guess = "Worker_Name" if "Worker_Name" in x_df.columns else ("Name_of_Workman" if "Name_of_Workman" in x_df.columns else ("Name" if "Name" in x_df.columns else None))
-                            if name_col_guess:
-                                x_df = x_df[~x_df[name_col_guess].astype(str).str.upper().str.contains("TOTAL", na=False)].reset_index(drop=True)
-
-                            full_w_all = load_fn("worker_master")
-                            resolved_f17_wids = {}
-                            ambiguous_f17_rows = []
-
-                            for idx17, xr in x_df.iterrows():
-                                raw_nm_17 = str(xr.get(name_col_guess, "")) if name_col_guess else ""
-                                snapped_wid17, clean_wn17, _ = snap_pdf_row_to_master(raw_nm_17, "", full_w_all)
+                            if x_df.empty or ("Net_Amount_Paid" not in x_df.columns and "Net_Amount" not in x_df.columns):
+                                st.error("Unable to extract wage records from this Form XVII file. Please verify the file format.")
+                            else:
+                                net_col = "Net_Amount_Paid" if "Net_Amount_Paid" in x_df.columns else "Net_Amount"
+                                name_col_guess = "Worker_Name" if "Worker_Name" in x_df.columns else ("Name_of_Workman" if "Name_of_Workman" in x_df.columns else ("Name" if "Name" in x_df.columns else None))
                                 if name_col_guess:
-                                    x_df.at[idx17, name_col_guess] = clean_wn17
+                                    x_df = x_df[~x_df[name_col_guess].astype(str).str.upper().str.contains("TOTAL", na=False)].reset_index(drop=True)
 
-                                appr_d = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
-                                wm_hits = full_w_all[full_w_all["Full_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
-                                same_in_17 = len(x_df[x_df[name_col_guess].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)]) if name_col_guess else 1
+                                full_w_all = load_fn("worker_master")
+                                resolved_f17_wids = {}
+                                ambiguous_f17_rows = []
 
-                                if snapped_wid17 and same_in_17 == 1:
-                                    resolved_f17_wids[idx17] = snapped_wid17
-                                elif len(wm_hits) > 1 or same_in_17 > 1:
-                                    f16_same = f16_month_df[
-                                        (f16_month_df["Worker_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)) &
-                                        (pd.to_numeric(f16_month_df["Punch_Days_Count"], errors="coerce") == appr_d) &
-                                        (f16_month_df["Worker_ID"].astype(str).str.strip() != "")
-                                    ]
-                                    default_guess_wid = str(f16_same.iloc[0]["Worker_ID"]) if len(f16_same) == 1 else ""
-                                    ambiguous_f17_rows.append((idx17, x_df.loc[idx17], wm_hits if not wm_hits.empty else full_w_all, default_guess_wid))
-                                else:
-                                    resolved_f17_wids[idx17] = snapped_wid17
-
-                            net_sum = pd.to_numeric(x_df[net_col], errors="coerce").fillna(0).sum()
-                            st.info(f"📄 Ready to Import: **{len(x_df)} records** • Net Payable: **₹{net_sum:,.0f}**")
-
-                            if ambiguous_f17_rows:
-                                st.warning(f"⚠️ **Duplicate Name Resolver ({len(ambiguous_f17_rows)} Same-Name Entries):** Confirm exact Worker ID below:")
-                                for idx17, xr, cand_df, def_wid in ambiguous_f17_rows:
-                                    opt_map = {"-- Unmapped --": ""}
-                                    def_idx = 0
-                                    for _, cw in cand_df.iterrows():
-                                        f_lbl = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
-                                        ac_lbl = f" | A/C: ...{str(cw.get('Bank_Account_No', ''))[-4:]}" if str(cw.get("Bank_Account_No", "")).strip() else ""
-                                        lbl_str = f"{cw['Worker_ID']} — {cw['Full_Name']}{f_lbl}{ac_lbl}"
-                                        opt_map[lbl_str] = str(cw["Worker_ID"])
-                                        if def_wid and str(cw["Worker_ID"]) == def_wid:
-                                            def_idx = len(opt_map) - 1
-
-                                    reg_sl = clean_excel_cell(xr.get("Register_Sl_No", ""))
-                                    d_val = float(pd.to_numeric(xr.get("Approved_Days", 0), errors="coerce") or 0)
-                                    n_val = float(pd.to_numeric(xr.get(net_col, 0), errors="coerce") or 0)
-                                    chosen_17 = st.selectbox(
-                                        f"Form XVII Row: **{xr.get(name_col_guess)}** | Reg. Sl. No: **`{reg_sl or 'N/A'}`** | Days: **{d_val:.0f}** | Net Pay: **₹{n_val:,.0f}**",
-                                        list(opt_map.keys()),
-                                        index=def_idx,
-                                        key=f"f17_dup_res_{idx17}"
-                                    )
-                                    resolved_f17_wids[idx17] = opt_map[chosen_17]
-
-                            # Interactive UI Dropdown Fallback for any unmapped row (Zero future code edits needed)
-                            unmapped_indices = [idx17 for idx17 in range(len(x_df)) if not resolved_f17_wids.get(idx17, "")]
-                            if unmapped_indices and not full_w_all.empty:
-                                st.error(f"🚨 **{len(unmapped_indices)} Form XVII row(s)** did not auto-match Master Register — map directly below:")
-                                all_master_opts = {"-- Leave Unmapped --": ""}
-                                for _, mw in full_w_all.sort_values(by="Full_Name").iterrows():
-                                    f_s = f" (S/o W/o {mw['Father_Husband_Name']})" if str(mw.get("Father_Husband_Name", "")).strip() else ""
-                                    all_master_opts[f"{mw['Worker_ID']} — {mw['Full_Name']}{f_s}"] = str(mw["Worker_ID"])
-                                for u_idx in unmapped_indices:
-                                    ur_row = x_df.loc[u_idx]
-                                    u_sel = st.selectbox(
-                                        f"Map Form XVII Row: **{ur_row.get(name_col_guess)}** | Days: **{ur_row.get('Approved_Days')}** | Net Pay: **₹{float(pd.to_numeric(ur_row.get(net_col, 0), errors='coerce') or 0):,.0f}**",
-                                        list(all_master_opts.keys()),
-                                        key=f"f17_unmapped_fix_{u_idx}"
-                                    )
-                                    resolved_f17_wids[u_idx] = all_master_opts[u_sel]
-
-                            if not f16_month_df.empty:
-                                f17_matched_ids = {v for v in resolved_f17_wids.values() if v}
-                                f17_clean_names = {_collapse_name_chars(v) for v in x_df[name_col_guess].tolist()} if name_col_guess else set()
-                                missing_from_17 = []
-                                for _, r16_chk in f16_month_df.iterrows():
-                                    w16_id = str(r16_chk.get("Worker_ID", "")).strip()
-                                    w16_nm = normalize_name_key(r16_chk.get("Worker_Name", ""))
-                                    w16_days = float(pd.to_numeric(r16_chk.get("Punch_Days_Count", 0), errors="coerce") or 0)
-                                    in_17_by_id = (w16_id != "" and w16_id in f17_matched_ids)
-                                    in_17_by_nm = (_collapse_name_chars(w16_nm) != "" and _collapse_name_chars(w16_nm) in f17_clean_names)
-                                    if not in_17_by_id and not in_17_by_nm:
-                                        missing_from_17.append({
-                                            "Worker_ID": w16_id or "Unmapped",
-                                            "Worker_Name": w16_nm,
-                                            "Father_Husband_Name": r16_chk.get("Father_Husband_Name", ""),
-                                            "Form_XVI_Days": w16_days
-                                        })
-                                if missing_from_17:
-                                    st.warning(f"🔎 **In Form XVI but Missing in Form XVII ({len(missing_from_17)} Worker):**")
-                                    st.dataframe(pd.DataFrame(missing_from_17), use_container_width=True, hide_index=True)
-
-                            st.dataframe(x_df.head(8), use_container_width=True, hide_index=True)
-
-                            import_mode = st.radio("Import Mode", ["Replace Month Data", "Append / Merge with Existing Month"], horizontal=True)
-                            if st.button("Commit Form XVII Compliance Data", type="primary", use_container_width=True):
-                                new_records = []
                                 for idx17, xr in x_df.iterrows():
-                                    w_name_raw = normalize_name_key(xr.get("Worker_Name") or xr.get("Name_of_Workman") or xr.get("Name") or "")
-                                    if not w_name_raw or "TOTAL" in w_name_raw:
-                                        continue
-                                    appr_days = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
-                                    net_paid = float(pd.to_numeric(xr.get("Net_Amount_Paid") or xr.get("Net_Amount") or 0.0, errors="coerce") or 0.0)
-                                    if net_paid <= 0:
-                                        continue
-                                    matched_wid = resolved_f17_wids.get(idx17, "")
-                                    reg_sl_v = clean_excel_cell(xr.get("Register_Sl_No", ""))
-                                    new_records.append({
-                                        "Wages_Period": target_ym, "Worker_ID": matched_wid,
-                                        "Worker_Name": w_name_raw, "Register_Sl_No": reg_sl_v,
-                                        "Approved_Days": appr_days, "Net_Amount_Paid": net_paid,
-                                        "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                                    })
+                                    raw_nm_17 = str(xr.get(name_col_guess, "")) if name_col_guess else ""
+                                    snapped_wid17, clean_wn17, _ = snap_pdf_row_to_master(raw_nm_17, "", full_w_all)
+                                    if name_col_guess:
+                                        x_df.at[idx17, name_col_guess] = clean_wn17
 
-                                new_df = pd.DataFrame(new_records)
-                                if import_mode.startswith("Replace"):
-                                    if not tata_df.empty and "Wages_Period" in tata_df.columns:
-                                        tata_df = tata_df[~tata_df["Wages_Period"].apply(period_matches)]
-                                    final_tata = pd.concat([tata_df, new_df], ignore_index=True)
-                                else:
-                                    existing_m = tata_df[tata_df["Wages_Period"].apply(period_matches)].copy() if not tata_df.empty and "Wages_Period" in tata_df.columns else pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
-                                    other_m = tata_df[~tata_df["Wages_Period"].apply(period_matches)].copy() if not tata_df.empty and "Wages_Period" in tata_df.columns else tata_df.copy()
-                                    combined_m = pd.concat([existing_m, new_df], ignore_index=True)
-                                    combined_m["Approved_Days"] = pd.to_numeric(combined_m["Approved_Days"], errors="coerce").fillna(0.0)
-                                    combined_m["Net_Amount_Paid"] = pd.to_numeric(combined_m["Net_Amount_Paid"], errors="coerce").fillna(0.0)
-                                    combined_m["_grp_key"] = combined_m.apply(lambda r: str(r["Worker_ID"]).strip() if str(r["Worker_ID"]).strip() else str(r["Worker_Name"]).strip(), axis=1)
-                                    merged_month_df = combined_m.groupby("_grp_key", as_index=False).agg({
-                                        "Wages_Period": "first", "Worker_ID": "first", "Worker_Name": "first",
-                                        "Register_Sl_No": "first", "Approved_Days": "sum", "Net_Amount_Paid": "sum", "Uploaded_At": "last"
-                                    })
-                                    final_tata = pd.concat([other_m, merged_month_df[TATA_COMPLIANCE_COLS]], ignore_index=True)
+                                    appr_d = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
+                                    wm_hits = full_w_all[full_w_all["Full_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
+                                    same_in_17 = len(x_df[x_df[name_col_guess].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)]) if name_col_guess else 1
 
-                                if save_fn("tata_form_xvii", final_tata[TATA_COMPLIANCE_COLS]):
-                                    st.success(f"Committed {len(new_records)} records!")
+                                    if snapped_wid17 and same_in_17 == 1:
+                                        resolved_f17_wids[idx17] = snapped_wid17
+                                    elif len(wm_hits) > 1 or same_in_17 > 1:
+                                        f16_same = f16_month_df[
+                                            (f16_month_df["Worker_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)) &
+                                            (pd.to_numeric(f16_month_df["Punch_Days_Count"], errors="coerce") == appr_d) &
+                                            (f16_month_df["Worker_ID"].astype(str).str.strip() != "")
+                                        ]
+                                        default_guess_wid = str(f16_same.iloc[0]["Worker_ID"]) if len(f16_same) == 1 else ""
+                                        ambiguous_f17_rows.append((idx17, x_df.loc[idx17], wm_hits if not wm_hits.empty else full_w_all, default_guess_wid))
+                                    else:
+                                        resolved_f17_wids[idx17] = snapped_wid17
+
+                                net_sum = pd.to_numeric(x_df[net_col], errors="coerce").fillna(0).sum()
+                                st.info(f"📄 Ready to Import: **{len(x_df)} records** • Net Payable: **₹{net_sum:,.0f}**")
+
+                                if ambiguous_f17_rows:
+                                    st.warning(f"⚠️ **Duplicate Name Resolver ({len(ambiguous_f17_rows)} Same-Name Entries):** Confirm exact Worker ID below:")
+                                    for idx17, xr, cand_df, def_wid in ambiguous_f17_rows:
+                                        opt_map = {"-- Unmapped --": ""}
+                                        def_idx = 0
+                                        for _, cw in cand_df.iterrows():
+                                            f_lbl = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
+                                            ac_lbl = f" | A/C: ...{str(cw.get('Bank_Account_No', ''))[-4:]}" if str(cw.get("Bank_Account_No", "")).strip() else ""
+                                            lbl_str = f"{cw['Worker_ID']} — {cw['Full_Name']}{f_lbl}{ac_lbl}"
+                                            opt_map[lbl_str] = str(cw["Worker_ID"])
+                                            if def_wid and str(cw["Worker_ID"]) == def_wid:
+                                                def_idx = len(opt_map) - 1
+
+                                        reg_sl = clean_excel_cell(xr.get("Register_Sl_No", ""))
+                                        d_val = float(pd.to_numeric(xr.get("Approved_Days", 0), errors="coerce") or 0)
+                                        n_val = float(pd.to_numeric(xr.get(net_col, 0), errors="coerce") or 0)
+                                        chosen_17 = st.selectbox(
+                                            f"Form XVII Row: **{xr.get(name_col_guess)}** | Reg. Sl. No: **`{reg_sl or 'N/A'}`** | Days: **{d_val:.0f}** | Net Pay: **₹{n_val:,.0f}**",
+                                            list(opt_map.keys()),
+                                            index=def_idx,
+                                            key=f"f17_dup_res_{idx17}"
+                                        )
+                                        resolved_f17_wids[idx17] = opt_map[chosen_17]
+
+                                unmapped_indices = [idx17 for idx17 in range(len(x_df)) if not resolved_f17_wids.get(idx17, "")]
+                                if unmapped_indices and not full_w_all.empty:
+                                    st.error(f"🚨 **{len(unmapped_indices)} Form XVII row(s)** did not auto-match Master Register — map directly below:")
+                                    all_master_opts = {"-- Leave Unmapped --": ""}
+                                    for _, mw in full_w_all.sort_values(by="Full_Name").iterrows():
+                                        f_s = f" (S/o W/o {mw['Father_Husband_Name']})" if str(mw.get("Father_Husband_Name", "")).strip() else ""
+                                        all_master_opts[f"{mw['Worker_ID']} — {mw['Full_Name']}{f_s}"] = str(mw["Worker_ID"])
+                                    for u_idx in unmapped_indices:
+                                        ur_row = x_df.loc[u_idx]
+                                        u_sel = st.selectbox(
+                                            f"Map Form XVII Row: **{ur_row.get(name_col_guess)}** | Days: **{ur_row.get('Approved_Days')}** | Net Pay: **₹{float(pd.to_numeric(ur_row.get(net_col, 0), errors='coerce') or 0):,.0f}**",
+                                            list(all_master_opts.keys()),
+                                            key=f"f17_unmapped_fix_{u_idx}"
+                                        )
+                                        resolved_f17_wids[u_idx] = all_master_opts[u_sel]
+
+                                if not f16_month_df.empty:
+                                    f17_matched_ids = {v for v in resolved_f17_wids.values() if v}
+                                    f17_clean_names = {_collapse_name_chars(v) for v in x_df[name_col_guess].tolist()} if name_col_guess else set()
+                                    missing_from_17 = []
+                                    for _, r16_chk in f16_month_df.iterrows():
+                                        w16_id = str(r16_chk.get("Worker_ID", "")).strip()
+                                        w16_nm = normalize_name_key(r16_chk.get("Worker_Name", ""))
+                                        w16_days = float(pd.to_numeric(r16_chk.get("Punch_Days_Count", 0), errors="coerce") or 0)
+                                        in_17_by_id = (w16_id != "" and w16_id in f17_matched_ids)
+                                        in_17_by_nm = (_collapse_name_chars(w16_nm) != "" and _collapse_name_chars(w16_nm) in f17_clean_names)
+                                        if not in_17_by_id and not in_17_by_nm:
+                                            missing_from_17.append({
+                                                "Worker_ID": w16_id or "Unmapped",
+                                                "Worker_Name": w16_nm,
+                                                "Father_Husband_Name": r16_chk.get("Father_Husband_Name", ""),
+                                                "Form_XVI_Days": w16_days
+                                            })
+                                    if missing_from_17:
+                                        st.warning(f"🔎 **In Form XVI but Missing in Form XVII ({len(missing_from_17)} Worker):**")
+                                        st.dataframe(pd.DataFrame(missing_from_17), use_container_width=True, hide_index=True)
+
+                                st.dataframe(x_df.head(8), use_container_width=True, hide_index=True)
+
+                                import_mode = st.radio("Import Mode", ["Replace Month Data", "Append / Merge with Existing Month"], horizontal=True)
+                                if st.button("Commit Form XVII Compliance Data", type="primary", use_container_width=True):
+                                    new_records = []
+                                    for idx17, xr in x_df.iterrows():
+                                        w_name_raw = normalize_name_key(xr.get("Worker_Name") or xr.get("Name_of_Workman") or xr.get("Name") or "")
+                                        if not w_name_raw or "TOTAL" in w_name_raw:
+                                            continue
+                                        appr_days = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
+                                        net_paid = float(pd.to_numeric(xr.get("Net_Amount_Paid") or xr.get("Net_Amount") or 0.0, errors="coerce") or 0.0)
+                                        if net_paid <= 0:
+                                            continue
+                                        matched_wid = resolved_f17_wids.get(idx17, "")
+                                        reg_sl_v = clean_excel_cell(xr.get("Register_Sl_No", ""))
+                                        new_records.append({
+                                            "Wages_Period": target_ym, "Worker_ID": matched_wid,
+                                            "Worker_Name": w_name_raw, "Register_Sl_No": reg_sl_v,
+                                            "Approved_Days": appr_days, "Net_Amount_Paid": net_paid,
+                                            "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                        })
+
+                                    new_df = pd.DataFrame(new_records)
+                                    if import_mode.startswith("Replace"):
+                                        if not tata_df.empty and "Wages_Period" in tata_df.columns:
+                                            tata_df = tata_df[~tata_df["Wages_Period"].apply(period_matches)]
+                                        final_tata = pd.concat([tata_df, new_df], ignore_index=True)
+                                    else:
+                                        existing_m = tata_df[tata_df["Wages_Period"].apply(period_matches)].copy() if not tata_df.empty and "Wages_Period" in tata_df.columns else pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
+                                        other_m = tata_df[~tata_df["Wages_Period"].apply(period_matches)].copy() if not tata_df.empty and "Wages_Period" in tata_df.columns else tata_df.copy()
+                                        combined_m = pd.concat([existing_m, new_df], ignore_index=True)
+                                        combined_m["Approved_Days"] = pd.to_numeric(combined_m["Approved_Days"], errors="coerce").fillna(0.0)
+                                        combined_m["Net_Amount_Paid"] = pd.to_numeric(combined_m["Net_Amount_Paid"], errors="coerce").fillna(0.0)
+                                        combined_m["_grp_key"] = combined_m.apply(lambda r: str(r["Worker_ID"]).strip() if str(r["Worker_ID"]).strip() else str(r["Worker_Name"]).strip(), axis=1)
+                                        merged_month_df = combined_m.groupby("_grp_key", as_index=False).agg({
+                                            "Wages_Period": "first", "Worker_ID": "first", "Worker_Name": "first",
+                                            "Register_Sl_No": "first", "Approved_Days": "sum", "Net_Amount_Paid": "sum", "Uploaded_At": "last"
+                                        })
+                                        final_tata = pd.concat([other_m, merged_month_df[TATA_COMPLIANCE_COLS]], ignore_index=True)
+
+                                    if save_fn("tata_form_xvii", final_tata[TATA_COMPLIANCE_COLS]):
+                                        st.success(f"Committed {len(new_records)} records!")
+                                        st.rerun()
+
+        # ---------------- TAB 2: PAYROLL, SELECTIVE EXCESS RESOLVER & MONTH LOCK ----------------
+        with tab_recon:
+            if is_cur_month_locked:
+                st.error(
+                    f"🔒 **{wage_period_str} IS MARKED AS PAID & LOCKED** "
+                    f"(Locked by `{lock_info.get('Locked_By', 'Admin')}` on `{lock_info.get('Locked_At', '')}`). "
+                    f"All attendance, Form XVI/XVII imports, advances, and payouts for this month are frozen."
+                )
+                if is_admin:
+                    with st.expander("🔓 Admin Emergency Unlock (Re-open Month for Corrections)", expanded=False):
+                        unlock_reason = st.text_input("Reason for Unlocking Month", placeholder="e.g. Statutory audit revision", key=f"unlock_rsn_{target_ym}").strip()
+                        if st.button(f"🔓 Unlock {wage_period_str}", type="secondary", key=f"btn_unlock_{target_ym}"):
+                            if not unlock_reason:
+                                st.error("Please enter a reason to unlock.")
+                            else:
+                                lock_df = load_fn("payroll_month_locks")
+                                if not lock_df.empty and "Wages_Period" in lock_df.columns:
+                                    lock_df = lock_df[lock_df["Wages_Period"].astype(str).str.strip() != target_ym].copy()
+                                if lock_df.empty:
+                                    lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
+                                if save_fn("payroll_month_locks", lock_df[PAYROLL_LOCK_COLS]):
+                                    log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_UNLOCKED", unlock_reason)
+                                    st.success(f"{wage_period_str} unlocked!")
                                     st.rerun()
 
-        # ---------------- TAB 2: PAYROLL & RECONCILIATION ----------------
-        with tab_recon:
             if recon_rows:
                 recon_df_view = pd.DataFrame(recon_rows)
                 k_r1, k_r2, k_r3, k_r4 = st.columns(4)
@@ -4230,13 +4323,232 @@ def render_attendance_module(
                 k_r4.metric("Advance Adjusted", f"₹{recon_df_view['Adv. Ded. (₹)'].sum():,.0f}")
 
                 st.dataframe(recon_df_view, use_container_width=True, hide_index=True)
-                st.download_button(
-                    label=f"📥 Export {wage_period_str} Payroll Sheet (CSV)",
-                    data=recon_df_view.to_csv(index=False).encode("utf-8"),
-                    file_name=f"M_s_INDU_SAO_Payroll_{wage_period_str}.csv",
-                    mime="text/csv",
-                    type="secondary"
-                )
+
+                # --- SELECTIVE MISMATCH & EXCESS RESOLVER ---
+                mismatch_candidates = []
+                for wid_m, pm in payroll_results.items():
+                    f17_d = float(pm.get("Form_XVII_Days", 0.0))
+                    f17_n = float(pm.get("Form_XVII_Net", 0.0))
+                    tot_att_d = float(pm.get("Total_Days", 0.0))
+                    if f17_n <= 0:
+                        continue
+
+                    if pm["Wage_Type"] == "MONTHLY_FIXED":
+                        earned_net = float(pm.get("Gross_Wages", 0.0))
+                    else:
+                        p_g = round(pm["Punch_Days"] * pm["Base_Rate"], 0)
+                        ot_p = (pm["Base_Rate"] / 8.0) * pm["OT_Hours"]
+                        np_g = round(((pm["Non_Punch_Days"] + pm["Paid_Leave_Days"]) * pm["Base_Rate"]) + ot_p, 0)
+                        pf_d, esic_d = calculate_statutory_pf_esic(p_g, stat_cfg)
+                        earned_net = max(0.0, (p_g + np_g) - pf_d - esic_d)
+
+                    excess_amt = round(max(0.0, f17_n - earned_net), 0)
+                    day_gap = round(f17_d - tot_att_d, 1)
+
+                    if excess_amt > 2.0 or day_gap > 0:
+                        default_act = (
+                            "🔄 Sync Attendance to Form XVII (Missing Field Entry)"
+                            if tot_att_d == 0
+                            else "💸 Post Excess to Advance Ledger"
+                        )
+                        mismatch_candidates.append({
+                            "Worker_ID": wid_m,
+                            "Name": pm["Worker_Name"],
+                            "Field_Days": tot_att_d,
+                            "Form_XVII_Days": f17_d,
+                            "Form_XVII_Paid (₹)": f17_n,
+                            "Earned_Net (₹)": earned_net,
+                            "Excess_Amount (₹)": excess_amt,
+                            "Action": default_act
+                        })
+
+                if mismatch_candidates and not is_cur_month_locked and is_admin:
+                    st.markdown("---")
+                    with st.container(border=True):
+                        st.markdown("###### ⚖️ Selective Form XVII Mismatch & Excess Resolver")
+                        st.caption(
+                            "Choose per worker: **Sync Attendance to Form XVII** (if field attendance was missed—no advance charged) "
+                            "or **Post Excess to Advance Ledger** (if actual attendance was lower than Form XVII payout—recovers excess next month)."
+                        )
+                        mm_df = pd.DataFrame(mismatch_candidates)
+                        edited_mm_df = st.data_editor(
+                            mm_df,
+                            use_container_width=True,
+                            hide_index=True,
+                            disabled=["Worker_ID", "Name", "Field_Days", "Form_XVII_Days", "Form_XVII_Paid (₹)", "Earned_Net (₹)", "Excess_Amount (₹)"],
+                            column_config={
+                                "Action": st.column_config.SelectboxColumn(
+                                    "Action",
+                                    options=[
+                                        "🔄 Sync Attendance to Form XVII (Missing Field Entry)",
+                                        "💸 Post Excess to Advance Ledger",
+                                        "⏭️ Ignore / Keep As-Is"
+                                    ],
+                                    required=True
+                                )
+                            },
+                            key=f"mm_resolver_editor_{target_ym}"
+                        )
+
+                        if st.button(f"🚀 Apply Selected Mismatch Actions ({wage_period_str})", type="primary", key=f"btn_apply_mm_{target_ym}"):
+                            sync_att_rows = edited_mm_df[edited_mm_df["Action"].str.startswith("🔄")]
+                            post_adv_rows = edited_mm_df[edited_mm_df["Action"].str.startswith("💸")]
+
+                            att_synced_cnt = 0
+                            adv_posted_cnt = 0
+                            adv_posted_tot = 0.0
+
+                            if not sync_att_rows.empty:
+                                full_m_cur = load_fn("muster_roll")
+                                if full_m_cur.empty or "Date" not in full_m_cur.columns:
+                                    full_m_cur = pd.DataFrame(columns=MUSTER_ROLL_COLS)
+                                else:
+                                    full_m_cur["Date"] = full_m_cur["Date"].apply(_norm_payroll_ymd)
+
+                                new_muster_entries = []
+                                w_lookup_all = {str(r["Worker_ID"]).strip(): r for _, r in w_master_full.iterrows()}
+
+                                for _, sr in sync_att_rows.iterrows():
+                                    s_wid = str(sr["Worker_ID"]).strip()
+                                    target_d_cnt = int(round(float(sr["Form_XVII_Days"])))
+                                    if target_d_cnt <= 0 or s_wid not in w_lookup_all:
+                                        continue
+
+                                    w_meta = w_lookup_all[s_wid]
+                                    w_wo_day = normalize_week_off(w_meta.get("Week_Off_Day", "Sunday"))
+
+                                    f16_w = f16_month_df[f16_month_df["Worker_ID"].astype(str).str.strip() == s_wid]
+                                    exact_dates = []
+                                    if not f16_w.empty:
+                                        for dl in f16_w["Punch_Dates_List"].astype(str):
+                                            for d_tok in dl.split(","):
+                                                dn = _norm_payroll_ymd(d_tok)
+                                                if dn.startswith(target_ym) and dn not in exact_dates:
+                                                    exact_dates.append(dn)
+
+                                    if len(exact_dates) < target_d_cnt:
+                                        days_in_mo = calendar.monthrange(sel_year, month_num)[1]
+                                        for d_i in range(1, days_in_mo + 1):
+                                            dt_obj = datetime.date(sel_year, month_num, d_i)
+                                            dt_s = dt_obj.strftime("%Y-%m-%d")
+                                            if dt_obj.strftime("%A") != w_wo_day and dt_s not in exact_dates:
+                                                exact_dates.append(dt_s)
+                                            if len(exact_dates) >= target_d_cnt:
+                                                break
+
+                                    chosen_dates = sorted(exact_dates[:target_d_cnt])
+                                    full_m_cur = full_m_cur[
+                                        ~((full_m_cur["Worker_ID"].astype(str).str.strip() == s_wid) & (full_m_cur["Date"].str.startswith(target_ym)))
+                                    ].copy()
+
+                                    for dt_fill in chosen_dates:
+                                        new_muster_entries.append({
+                                            "Date": dt_fill,
+                                            "Worker_ID": s_wid,
+                                            "Worker_Name": str(w_meta["Full_Name"]),
+                                            "Division": str(w_meta["Division"]),
+                                            "Attendance": "P",
+                                            "OT_Hours": 0.0,
+                                            "Duty_Location": "Punch",
+                                            "Advance_Amount": 0.0,
+                                            "Payment_Mode": "Cash",
+                                            "Supervisor": current_user,
+                                            "Remarks": "Auto-Filled from Form XVII Compliance"
+                                        })
+                                    att_synced_cnt += 1
+
+                                if new_muster_entries:
+                                    merged_m_save = pd.concat([full_m_cur, pd.DataFrame(new_muster_entries)], ignore_index=True)
+                                    save_fn("muster_roll", merged_m_save[MUSTER_ROLL_COLS])
+
+                            if not post_adv_rows.empty:
+                                adv_cur_df = load_fn("worker_advances")
+                                if adv_cur_df.empty or "Txn_ID" not in adv_cur_df.columns:
+                                    adv_cur_df = pd.DataFrame(columns=ADVANCE_LOG_COLS)
+
+                                next_m_year = sel_year + 1 if month_num == 12 else sel_year
+                                next_m_num = 1 if month_num == 12 else month_num + 1
+                                next_m_first_dt = f"{next_m_year:04d}-{next_m_num:02d}-01"
+
+                                w_lookup_all = {str(r["Worker_ID"]).strip(): r for _, r in w_master_full.iterrows()}
+                                base_ts = int(time.time())
+                                new_adv_rows = []
+
+                                for idx_a, ar in post_adv_rows.iterrows():
+                                    a_wid = str(ar["Worker_ID"]).strip()
+                                    ex_amt = float(pd.to_numeric(ar["Excess_Amount (₹)"], errors="coerce") or 0.0)
+                                    if ex_amt <= 0 or a_wid not in w_lookup_all:
+                                        continue
+
+                                    rem_tag = f"Form XVII Compliance Excess ({wage_period_str})"
+                                    adv_cur_df = adv_cur_df[
+                                        ~((adv_cur_df["Worker_ID"].astype(str).str.strip() == a_wid) & (adv_cur_df["Remarks"].astype(str) == rem_tag))
+                                    ].copy()
+
+                                    w_meta = w_lookup_all[a_wid]
+                                    new_adv_rows.append({
+                                        "Txn_ID": f"F17-EX-{base_ts}-{idx_a + 1}",
+                                        "Date": next_m_first_dt,
+                                        "Worker_ID": a_wid,
+                                        "Worker_Name": str(w_meta["Full_Name"]),
+                                        "Division": str(w_meta["Division"]),
+                                        "Amount": ex_amt,
+                                        "Payment_Mode": "Bank Transfer",
+                                        "Supervisor": current_user,
+                                        "Remarks": rem_tag
+                                    })
+                                    adv_posted_cnt += 1
+                                    adv_posted_tot += ex_amt
+
+                                if new_adv_rows:
+                                    merged_adv_save = pd.concat([adv_cur_df, pd.DataFrame(new_adv_rows)], ignore_index=True)
+                                    save_fn("worker_advances", merged_adv_save[ADVANCE_LOG_COLS])
+
+                            if att_synced_cnt > 0 or adv_posted_cnt > 0:
+                                st.success(
+                                    f"Done! Synced attendance for **{att_synced_cnt} worker(s)** and posted **₹{adv_posted_tot:,.0f}** "
+                                    f"excess advance across **{adv_posted_cnt} worker(s)** (effective `{next_m_first_dt if adv_posted_cnt > 0 else target_ym}`)."
+                                )
+                                st.rerun()
+                            else:
+                                st.info("No actionable rows selected (all set to Ignore).")
+
+                st.markdown("---")
+                act_b1, act_b2 = st.columns([1.2, 1.4])
+                with act_b1:
+                    st.download_button(
+                        label=f"📥 Export {wage_period_str} Payroll Sheet (CSV)",
+                        data=recon_df_view.to_csv(index=False).encode("utf-8"),
+                        file_name=f"M_s_INDU_SAO_Payroll_{wage_period_str}.csv",
+                        mime="text/csv",
+                        type="secondary",
+                        use_container_width=True
+                    )
+                with act_b2:
+                    if not is_cur_month_locked and is_admin:
+                        if st.button(f"🔒 Mark {wage_period_str} as PAID & LOCK Month", type="primary", use_container_width=True, key=f"btn_lock_month_{target_ym}"):
+                            lock_df = load_fn("payroll_month_locks")
+                            if lock_df.empty or "Wages_Period" not in lock_df.columns:
+                                lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
+                            else:
+                                lock_df = lock_df[lock_df["Wages_Period"].astype(str).str.strip() != target_ym].copy()
+
+                            f17_tot_v = float(recon_df_view["Form XVII Bank (₹)"].sum())
+                            np_tot_v = float(recon_df_view["Balance Top-Up / Non-Punch Net (₹)"].sum())
+                            new_lock_row = {
+                                "Wages_Period": target_ym,
+                                "Status": "PAID_LOCKED",
+                                "Locked_By": f"{user_display_name} ({current_user})",
+                                "Locked_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                "Form_XVII_Total": f17_tot_v,
+                                "Net_Payout_Total": f17_tot_v + np_tot_v,
+                                "Remarks": f"Marked Paid & Locked for {wage_period_str}"
+                            }
+                            upd_lock_df = pd.concat([lock_df, pd.DataFrame([new_lock_row])], ignore_index=True)
+                            if save_fn("payroll_month_locks", upd_lock_df[PAYROLL_LOCK_COLS]):
+                                log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_PAID_LOCKED", f"F17=₹{f17_tot_v:,.0f}, TopUp=₹{np_tot_v:,.0f}")
+                                st.success(f"🔒 {wage_period_str} is now marked PAID & LOCKED!")
+                                st.rerun()
             else:
                 st.info(f"No attendance or payroll data found for {wage_period_str}.")
 
