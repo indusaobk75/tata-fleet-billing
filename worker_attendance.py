@@ -180,6 +180,19 @@ def clean_excel_cell(val):
     return s
 
 
+def _norm_payroll_ymd(val):
+    s = clean_excel_cell(val)
+    if not s:
+        return ""
+    m1 = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m1:
+        return f"{int(m1.group(1)):04d}-{int(m1.group(2)):02d}-{int(m1.group(3)):02d}"
+    m2 = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
+    if m2:
+        return f"{int(m2.group(3)):04d}-{int(m2.group(2)):02d}-{int(m2.group(1)):02d}"
+    return s[:10]
+
+
 def auto_map_excel_columns(df):
     df = df.copy()
     df.columns = [str(c).strip() for c in df.columns]
@@ -494,6 +507,53 @@ def _normalize_fuzzy_person_name(val):
     s = re.sub(r"([A-Z])\1+", r"\1", s)
     s = s.replace("EE", "I").replace("OO", "U")
     return s
+
+
+def _collapse_name_chars(val):
+    return re.sub(r"[^A-Z0-9]", "", normalize_name_key(val))
+
+
+def snap_pdf_row_to_master(raw_wname, raw_fname, w_master_df):
+    w_clean = normalize_name_key(raw_wname)
+    f_clean = normalize_name_key(raw_fname)
+    if w_master_df is None or w_master_df.empty or "Full_Name" not in w_master_df.columns:
+        return "", w_clean, f_clean
+
+    w_col = _collapse_name_chars(w_clean)
+    f_col = _collapse_name_chars(f_clean)
+    w_fuz = _normalize_fuzzy_person_name(w_clean).replace(" ", "")
+
+    exact_hits = []
+    fuzzy_hits = []
+    sub_hits = []
+
+    for _, r in w_master_df.iterrows():
+        m_wid = str(r.get("Worker_ID", "")).strip()
+        m_name = normalize_name_key(r.get("Full_Name", ""))
+        m_fath = normalize_name_key(r.get("Father_Husband_Name", ""))
+        m_ncol = _collapse_name_chars(m_name)
+        m_fcol = _collapse_name_chars(m_fath)
+        m_nfuz = _normalize_fuzzy_person_name(m_name).replace(" ", "")
+
+        if not m_ncol:
+            continue
+        if w_col == m_ncol:
+            exact_hits.append((m_wid, m_name, m_fath, m_fcol))
+        elif w_fuz == m_nfuz:
+            fuzzy_hits.append((m_wid, m_name, m_fath, m_fcol))
+        elif len(m_ncol) >= 6 and (m_ncol in w_col) and f_col and m_fcol and (m_fcol in f_col or f_col in m_fcol):
+            sub_hits.append((m_wid, m_name, m_fath, m_fcol))
+
+    cands = exact_hits or fuzzy_hits or sub_hits
+    if len(cands) == 1:
+        return cands[0][0], cands[0][1], (cands[0][2] or f_clean)
+    elif len(cands) > 1:
+        if f_col:
+            f_matched = [c for c in cands if c[3] and (c[3] == f_col or c[3] in f_col or f_col in c[3])]
+            if len(f_matched) == 1:
+                return f_matched[0][0], f_matched[0][1], f_matched[0][2]
+        return "", cands[0][1], f_clean
+    return "", w_clean, f_clean
 
 
 def count_working_days_for_worker(year_val, month_val, week_off_day):
@@ -1077,7 +1137,6 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
 
                     w_name = normalize_name_key(" ".join(name_toks))
                     f_name = normalize_name_key(" ".join(fath_toks))
-                    # Strip any repeated column header words if present on continuation pages
                     w_name = re.sub(r"^.*?\bWORKER\b\s*", "", w_name).strip()
                     f_name = re.sub(r"^.*?\bNAME\b\s*", "", f_name).strip()
                     if not w_name or "TOTAL" in w_name:
@@ -1123,8 +1182,8 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
 
     return pd.DataFrame(parsed_records)
 
+
 def parse_tata_form_xvii_pdf(uploaded_pdf_file):
-    # Coordinate-based table extractor via pdfplumber (immune to page headers & trade column bleed)
     try:
         import pdfplumber
         uploaded_pdf_file.seek(0)
@@ -1189,7 +1248,6 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
                     if not clean_name or "TOTAL" in clean_name or "WORKMAN" in clean_name:
                         continue
 
-                    # Approved Days: numeric token immediately to the left of the rate formula (rw["x0"])
                     rw_x0 = float(rw["x0"])
                     left_num_words = [
                         w for w in row_words
@@ -1221,7 +1279,8 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
         pass
 
     return pd.DataFrame()
-    
+
+
 # ----------------- PAYROLL & ADVANCE CARRY-FORWARD ENGINE (OPTION 1 PRO-RATA FUEL) -----------------
 def calculate_statutory_pf_esic(punch_wages_only, stat_cfg=None):
     if punch_wages_only <= 0:
@@ -1248,19 +1307,6 @@ def classify_advance_category(payment_mode, remarks):
     if "fuel" in pm or "fuel" in rm or "diesel" in pm or "diesel" in rm or "petrol" in rm:
         return "Fuel"
     return "Cash/UPI"
-
-
-def _norm_payroll_ymd(val):
-    s = clean_excel_cell(val)
-    if not s:
-        return ""
-    m1 = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
-    if m1:
-        return f"{int(m1.group(1)):04d}-{int(m1.group(2)):02d}-{int(m1.group(3)):02d}"
-    m2 = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
-    if m2:
-        return f"{int(m2.group(3)):04d}-{int(m2.group(2)):02d}-{int(m2.group(1)):02d}"
-    return s[:10]
 
 
 def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg=None, fuel_map=None):
@@ -1365,11 +1411,11 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
                 if not tm_by_id.empty:
                     tm = tm_by_id
                 else:
-                    same_name_count = len(w_master[w_master["Full_Name"].apply(normalize_name_key) == normalize_name_key(wname)])
+                    same_name_count = len(w_master[w_master["Full_Name"].apply(_collapse_name_chars) == _collapse_name_chars(wname)])
                     if same_name_count <= 1:
                         tm = tata_p_df[
                             (tata_p_df["Worker_ID"].astype(str).str.strip() == "") &
-                            (tata_p_df["Worker_Name"].apply(normalize_name_key) == normalize_name_key(wname))
+                            (tata_p_df["Worker_Name"].apply(_collapse_name_chars) == _collapse_name_chars(wname))
                         ]
                     else:
                         tm = pd.DataFrame()
@@ -2560,7 +2606,7 @@ def render_attendance_module(
                     mime=roster_mime,
                     type="secondary"
                 )
-# 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
+                # 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
     elif current_view == "Daily Muster Roll (Field Attendance)":
         st.markdown("#### Daily Field Muster Roll")
         st.caption("Daily Entry, Worker-Wise Full Month Calendar, Bulk Monthly Excel Upload, and 90-Day Audit Trail")
@@ -3745,36 +3791,32 @@ def render_attendance_module(
                         st.error("Unable to parse active worker punch records from this Form XVI file.")
                     else:
                         full_w_all = load_fn("worker_master")
-                        st.success(f"Extracted {len(parsed_16)} active workers • Total Certified Days: {parsed_16['Punch_Days_Count'].sum():.0f}")
-
                         resolved_f16_wids = {}
                         ambiguous_f16_rows = []
 
                         for idx16, r16 in parsed_16.iterrows():
-                            wn_up = normalize_name_key(r16["Worker_Name"])
-                            fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
+                            snapped_wid, clean_wn, clean_fn = snap_pdf_row_to_master(
+                                r16["Worker_Name"],
+                                r16.get("Father_Husband_Name", ""),
+                                full_w_all
+                            )
+                            parsed_16.at[idx16, "Worker_Name"] = clean_wn
+                            parsed_16.at[idx16, "Father_Husband_Name"] = clean_fn
 
-                            wm_hits = full_w_all[full_w_all["Full_Name"].apply(normalize_name_key) == wn_up] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
-                            if wm_hits.empty and not full_w_all.empty and "Full_Name" in full_w_all.columns:
-                                wm_hits = full_w_all[full_w_all["Full_Name"].apply(_normalize_fuzzy_person_name) == _normalize_fuzzy_person_name(wn_up)]
-
-                            same_in_pdf = len(parsed_16[parsed_16["Worker_Name"].apply(normalize_name_key) == wn_up])
-
-                            if len(wm_hits) == 1 and same_in_pdf == 1:
-                                resolved_f16_wids[idx16] = str(wm_hits.iloc[0]["Worker_ID"])
-                            elif len(wm_hits) > 1 and fn_up:
-                                f_hits = wm_hits[wm_hits["Father_Husband_Name"].apply(normalize_name_key) == fn_up]
-                                if len(f_hits) == 1:
-                                    resolved_f16_wids[idx16] = str(f_hits.iloc[0]["Worker_ID"])
-                                else:
-                                    ambiguous_f16_rows.append((idx16, r16, wm_hits))
-                            elif len(wm_hits) > 1 or same_in_pdf > 1:
-                                ambiguous_f16_rows.append((idx16, r16, wm_hits if not wm_hits.empty else full_w_all))
+                            same_in_pdf = len(parsed_16[parsed_16["Worker_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn)])
+                            if snapped_wid and same_in_pdf == 1:
+                                resolved_f16_wids[idx16] = snapped_wid
                             else:
-                                resolved_f16_wids[idx16] = ""
+                                wm_hits = full_w_all[full_w_all["Full_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn)] if not full_w_all.empty else pd.DataFrame()
+                                if len(wm_hits) > 1 or same_in_pdf > 1:
+                                    ambiguous_f16_rows.append((idx16, parsed_16.loc[idx16], wm_hits if not wm_hits.empty else full_w_all))
+                                else:
+                                    resolved_f16_wids[idx16] = snapped_wid
+
+                        st.success(f"Extracted {len(parsed_16)} active workers • Total Certified Days: {parsed_16['Punch_Days_Count'].sum():.0f}")
 
                         if ambiguous_f16_rows:
-                            st.warning(f"⚠️ **Duplicate Name Resolver ({len(ambiguous_f16_rows)} Ambiguous Records):** Confirm exact Worker ID below:")
+                            st.warning(f"⚠️ **Duplicate / Unmatched Name Resolver ({len(ambiguous_f16_rows)} Records):** Confirm exact Worker ID below:")
                             for idx16, r16, cand_df in ambiguous_f16_rows:
                                 opt_map = {"-- Skip / Unmapped --": ""}
                                 for _, cw in cand_df.iterrows():
@@ -3790,24 +3832,12 @@ def render_attendance_module(
                         st.dataframe(parsed_16[["Worker_Name", "Father_Husband_Name", "Punch_Days_Count"]].head(10), use_container_width=True, hide_index=True)
 
                         if st.button("🔄 Sync Form XVI & Auto-Correct Muster Roll", type="primary", use_container_width=True):
-                            def _norm_ymd(d_val):
-                                s = clean_excel_cell(d_val)
-                                if not s:
-                                    return ""
-                                m1 = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
-                                if m1:
-                                    return f"{int(m1.group(1)):04d}-{int(m1.group(2)):02d}-{int(m1.group(3)):02d}"
-                                m2 = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
-                                if m2:
-                                    return f"{int(m2.group(3)):04d}-{int(m2.group(2)):02d}-{int(m2.group(1)):02d}"
-                                return s[:10]
-
                             full_m_all = load_fn("muster_roll")
                             if not full_m_all.empty:
                                 if "Duty_Location" in full_m_all.columns:
                                     full_m_all["Duty_Location"] = full_m_all["Duty_Location"].apply(normalize_duty_type)
                                 if "Date" in full_m_all.columns:
-                                    full_m_all["Date"] = full_m_all["Date"].apply(_norm_ymd)
+                                    full_m_all["Date"] = full_m_all["Date"].apply(_norm_payroll_ymd)
 
                             f16_rows_to_save = []
                             upgraded_to_punch_cnt = 0
@@ -3818,7 +3848,7 @@ def render_attendance_module(
                             for idx16, r16 in parsed_16.iterrows():
                                 wn_up = normalize_name_key(r16["Worker_Name"])
                                 fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
-                                p_dates = [_norm_ymd(d) for d in str(r16["Punch_Dates_List"]).split(",") if _norm_ymd(d)]
+                                p_dates = [_norm_payroll_ymd(d) for d in str(r16["Punch_Dates_List"]).split(",") if _norm_payroll_ymd(d)]
                                 matched_wid = resolved_f16_wids.get(idx16, "")
                                 p_cnt_16 = float(r16["Punch_Days_Count"])
 
@@ -3839,7 +3869,6 @@ def render_attendance_module(
                             if not full_m_all.empty and "Worker_ID" in full_m_all.columns and "Date" in full_m_all.columns:
                                 full_m_all["_wid_clean"] = full_m_all["Worker_ID"].astype(str).str.strip()
 
-                                # 1. Upgrade exact Form XVI dates from Non-Punch -> Punch
                                 for m_wid, valid_p_dates in synced_worker_dates.items():
                                     if valid_p_dates:
                                         mask_up = (
@@ -3856,7 +3885,6 @@ def render_attendance_module(
                                             )
                                             upgraded_to_punch_cnt += up_n
 
-                                # 2. Fallback: If a worker still has Non-Punch present days in target_ym up to their Form XVI certified count, upgrade them to Punch
                                 for m_wid, target_p_days in synced_worker_counts.items():
                                     cur_p_mask = (
                                         (full_m_all["_wid_clean"] == m_wid) &
@@ -3884,7 +3912,6 @@ def render_attendance_module(
                                             )
                                             upgraded_to_punch_cnt += take_n
 
-                                # 3. Downgrade unverified Punch -> Non-Punch if absent in Form XVI
                                 for _, wr in w_master.iterrows():
                                     chk_wid = str(wr["Worker_ID"]).strip()
                                     valid_dates_for_w = synced_worker_dates.get(chk_wid, set())
@@ -3931,9 +3958,9 @@ def render_attendance_module(
                         wn = normalize_name_key(wr["Full_Name"])
                         f16_hit = f16_month_df[f16_month_df["Worker_ID"].astype(str).str.strip() == wid]
                         if f16_hit.empty:
-                            same_cnt = len(w_master[w_master["Full_Name"].apply(normalize_name_key) == wn])
+                            same_cnt = len(w_master[w_master["Full_Name"].apply(_collapse_name_chars) == _collapse_name_chars(wn)])
                             if same_cnt <= 1:
-                                f16_hit = f16_month_df[f16_month_df["Worker_Name"].apply(normalize_name_key) == wn]
+                                f16_hit = f16_month_df[f16_month_df["Worker_Name"].apply(_collapse_name_chars) == _collapse_name_chars(wn)]
 
                         f16_dates = set()
                         f16_tot_days = 0.0
@@ -4017,8 +4044,7 @@ def render_attendance_module(
                     if xvii_file:
                         x_df = pd.DataFrame()
                         if xvii_file.name.lower().endswith(".pdf"):
-                            if PYPDF_AVAILABLE:
-                                x_df = parse_tata_form_xvii_pdf(xvii_file)
+                            x_df = parse_tata_form_xvii_pdf(xvii_file)
                         elif xvii_file.name.lower().endswith(".csv"):
                             x_df = pd.read_csv(xvii_file, dtype=str)
                             x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
@@ -4042,36 +4068,35 @@ def render_attendance_module(
                             if name_col_guess:
                                 x_df = x_df[~x_df[name_col_guess].astype(str).str.upper().str.contains("TOTAL", na=False)].reset_index(drop=True)
 
-                            net_sum = pd.to_numeric(x_df[net_col], errors="coerce").fillna(0).sum()
-                            st.info(f"📄 Ready to Import: **{len(x_df)} records** • Net Payable: **₹{net_sum:,.0f}**")
-
                             full_w_all = load_fn("worker_master")
                             resolved_f17_wids = {}
                             ambiguous_f17_rows = []
 
                             for idx17, xr in x_df.iterrows():
-                                w_name_raw = normalize_name_key(xr.get("Worker_Name") or xr.get("Name_of_Workman") or xr.get("Name") or "")
-                                if not w_name_raw:
-                                    continue
+                                raw_nm_17 = str(xr.get(name_col_guess, "")) if name_col_guess else ""
+                                snapped_wid17, clean_wn17, _ = snap_pdf_row_to_master(raw_nm_17, "", full_w_all)
+                                if name_col_guess:
+                                    x_df.at[idx17, name_col_guess] = clean_wn17
+
                                 appr_d = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
-                                wm_hits = full_w_all[full_w_all["Full_Name"].apply(normalize_name_key) == w_name_raw] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
-                                if wm_hits.empty and not full_w_all.empty and "Full_Name" in full_w_all.columns:
-                                    wm_hits = full_w_all[full_w_all["Full_Name"].apply(_normalize_fuzzy_person_name) == _normalize_fuzzy_person_name(w_name_raw)]
+                                wm_hits = full_w_all[full_w_all["Full_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
+                                same_in_17 = len(x_df[x_df[name_col_guess].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)]) if name_col_guess else 1
 
-                                same_in_17 = len(x_df[x_df[name_col_guess].apply(normalize_name_key) == w_name_raw]) if name_col_guess else 1
-
-                                if len(wm_hits) == 1 and same_in_17 == 1:
-                                    resolved_f17_wids[idx17] = str(wm_hits.iloc[0]["Worker_ID"])
+                                if snapped_wid17 and same_in_17 == 1:
+                                    resolved_f17_wids[idx17] = snapped_wid17
                                 elif len(wm_hits) > 1 or same_in_17 > 1:
                                     f16_same = f16_month_df[
-                                        (f16_month_df["Worker_Name"].apply(normalize_name_key) == w_name_raw) &
+                                        (f16_month_df["Worker_Name"].apply(_collapse_name_chars) == _collapse_name_chars(clean_wn17)) &
                                         (pd.to_numeric(f16_month_df["Punch_Days_Count"], errors="coerce") == appr_d) &
                                         (f16_month_df["Worker_ID"].astype(str).str.strip() != "")
                                     ]
                                     default_guess_wid = str(f16_same.iloc[0]["Worker_ID"]) if len(f16_same) == 1 else ""
-                                    ambiguous_f17_rows.append((idx17, xr, wm_hits if not wm_hits.empty else full_w_all, default_guess_wid))
+                                    ambiguous_f17_rows.append((idx17, x_df.loc[idx17], wm_hits if not wm_hits.empty else full_w_all, default_guess_wid))
                                 else:
-                                    resolved_f17_wids[idx17] = ""
+                                    resolved_f17_wids[idx17] = snapped_wid17
+
+                            net_sum = pd.to_numeric(x_df[net_col], errors="coerce").fillna(0).sum()
+                            st.info(f"📄 Ready to Import: **{len(x_df)} records** • Net Payable: **₹{net_sum:,.0f}**")
 
                             if ambiguous_f17_rows:
                                 st.warning(f"⚠️ **Duplicate Name Resolver ({len(ambiguous_f17_rows)} Same-Name Entries):** Confirm exact Worker ID below:")
@@ -4097,29 +4122,33 @@ def render_attendance_module(
                                     )
                                     resolved_f17_wids[idx17] = opt_map[chosen_17]
 
-                            # Cross-check diagnostics: Unmapped Master Register rows & Form XVI vs Form XVII missing workers
-                            unmapped_17_preview = []
-                            for idx17, xr in x_df.iterrows():
-                                if not resolved_f17_wids.get(idx17, ""):
-                                    unmapped_17_preview.append({
-                                        "Form_XVII_Name": xr.get(name_col_guess, ""),
-                                        "Approved_Days": xr.get("Approved_Days", ""),
-                                        "Net_Amount_Paid": xr.get(net_col, "")
-                                    })
-                            if unmapped_17_preview:
-                                st.error(f"🚨 **{len(unmapped_17_preview)} Form XVII row(s)** did not match any Employee in Master Register:")
-                                st.dataframe(pd.DataFrame(unmapped_17_preview), use_container_width=True, hide_index=True)
+                            # Interactive UI Dropdown Fallback for any unmapped row (Zero future code edits needed)
+                            unmapped_indices = [idx17 for idx17 in range(len(x_df)) if not resolved_f17_wids.get(idx17, "")]
+                            if unmapped_indices and not full_w_all.empty:
+                                st.error(f"🚨 **{len(unmapped_indices)} Form XVII row(s)** did not auto-match Master Register — map directly below:")
+                                all_master_opts = {"-- Leave Unmapped --": ""}
+                                for _, mw in full_w_all.sort_values(by="Full_Name").iterrows():
+                                    f_s = f" (S/o W/o {mw['Father_Husband_Name']})" if str(mw.get("Father_Husband_Name", "")).strip() else ""
+                                    all_master_opts[f"{mw['Worker_ID']} — {mw['Full_Name']}{f_s}"] = str(mw["Worker_ID"])
+                                for u_idx in unmapped_indices:
+                                    ur_row = x_df.loc[u_idx]
+                                    u_sel = st.selectbox(
+                                        f"Map Form XVII Row: **{ur_row.get(name_col_guess)}** | Days: **{ur_row.get('Approved_Days')}** | Net Pay: **₹{float(pd.to_numeric(ur_row.get(net_col, 0), errors='coerce') or 0):,.0f}**",
+                                        list(all_master_opts.keys()),
+                                        key=f"f17_unmapped_fix_{u_idx}"
+                                    )
+                                    resolved_f17_wids[u_idx] = all_master_opts[u_sel]
 
                             if not f16_month_df.empty:
                                 f17_matched_ids = {v for v in resolved_f17_wids.values() if v}
-                                f17_clean_names = {normalize_name_key(v) for v in x_df[name_col_guess].tolist()} if name_col_guess else set()
+                                f17_clean_names = {_collapse_name_chars(v) for v in x_df[name_col_guess].tolist()} if name_col_guess else set()
                                 missing_from_17 = []
                                 for _, r16_chk in f16_month_df.iterrows():
                                     w16_id = str(r16_chk.get("Worker_ID", "")).strip()
                                     w16_nm = normalize_name_key(r16_chk.get("Worker_Name", ""))
                                     w16_days = float(pd.to_numeric(r16_chk.get("Punch_Days_Count", 0), errors="coerce") or 0)
                                     in_17_by_id = (w16_id != "" and w16_id in f17_matched_ids)
-                                    in_17_by_nm = (w16_nm != "" and w16_nm in f17_clean_names)
+                                    in_17_by_nm = (_collapse_name_chars(w16_nm) != "" and _collapse_name_chars(w16_nm) in f17_clean_names)
                                     if not in_17_by_id and not in_17_by_nm:
                                         missing_from_17.append({
                                             "Worker_ID": w16_id or "Unmapped",
