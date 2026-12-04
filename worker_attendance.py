@@ -4324,50 +4324,78 @@ def render_attendance_module(
 
                 st.dataframe(recon_df_view, use_container_width=True, hide_index=True)
 
-                # --- SELECTIVE MISMATCH & EXCESS RESOLVER ---
+                # --- SELECTIVE MISMATCH & EXCESS RESOLVER (OPTION A: FULL COMPANY COST RECOVERY) ---
                 already_posted_excess_wids = set()
                 rem_tag_chk = f"Form XVII Compliance Excess ({wage_period_str})"
                 if adv_df is not None and not adv_df.empty and "Worker_ID" in adv_df.columns and "Remarks" in adv_df.columns:
                     posted_hits = adv_df[adv_df["Remarks"].astype(str).str.strip() == rem_tag_chk]
                     already_posted_excess_wids = set(posted_hits["Worker_ID"].astype(str).str.strip().tolist())
 
+                epf_cap_cfg = float(stat_cfg.get("EPF_WAGE_CEILING", DEFAULT_EPF_WAGE_CEILING))
+                esic_cap_cfg = float(stat_cfg.get("ESIC_WAGE_CEILING", DEFAULT_ESIC_WAGE_CEILING))
+
                 mismatch_candidates = []
                 for wid_m, pm in payroll_results.items():
                     f17_d = float(pm.get("Form_XVII_Days", 0.0))
                     f17_n = float(pm.get("Form_XVII_Net", 0.0))
                     tot_att_d = float(pm.get("Total_Days", 0.0))
+                    w_rate_m = float(pm.get("Base_Rate", 0.0))
                     if f17_n <= 0:
                         continue
 
                     if pm["Wage_Type"] == "MONTHLY_FIXED":
                         earned_net = float(pm.get("Gross_Wages", 0.0))
+                        earned_punch_gross = earned_net
                     else:
-                        p_g = round(pm["Punch_Days"] * pm["Base_Rate"], 0)
-                        ot_p = (pm["Base_Rate"] / 8.0) * pm["OT_Hours"]
-                        np_g = round(((pm["Non_Punch_Days"] + pm["Paid_Leave_Days"]) * pm["Base_Rate"]) + ot_p, 0)
+                        p_g = round(pm["Punch_Days"] * w_rate_m, 0)
+                        ot_p = (w_rate_m / 8.0) * pm["OT_Hours"]
+                        np_g = round(((pm["Non_Punch_Days"] + pm["Paid_Leave_Days"]) * w_rate_m) + ot_p, 0)
                         pf_d, esic_d = calculate_statutory_pf_esic(p_g, stat_cfg)
                         earned_net = max(0.0, (p_g + np_g) - pf_d - esic_d)
+                        earned_punch_gross = p_g
 
-                    excess_amt = round(max(0.0, f17_n - earned_net), 0)
+                    net_excess = round(max(0.0, f17_n - earned_net), 0)
                     day_gap = round(f17_d - tot_att_d, 1)
 
-                    if excess_amt > 2.0 or day_gap > 0:
+                    if net_excess > 2.0 or day_gap > 0:
+                        # Option A: Full Company Cost = Extra Gross + Employer PF (13%) + Employer ESIC (3.25%)
+                        if pm["Wage_Type"] == "MONTHLY_FIXED":
+                            extra_gross = net_excess
+                            emp_pf_cost = 0.0
+                            emp_esic_cost = 0.0
+                        else:
+                            extra_days = max(0.0, day_gap)
+                            extra_gross = round(extra_days * w_rate_m, 0) if extra_days > 0 else net_excess
+                            f17_punch_gross = round(f17_d * w_rate_m, 0)
+
+                            # Marginal Employer PF (13% = 12% EPF + 1% Admin) within EPF ceiling
+                            pf_base_after = min(f17_punch_gross, epf_cap_cfg) if epf_cap_cfg > 0 else f17_punch_gross
+                            pf_base_before = min(earned_punch_gross, epf_cap_cfg) if epf_cap_cfg > 0 else earned_punch_gross
+                            emp_pf_cost = round(max(0.0, pf_base_after - pf_base_before) * 0.13, 0)
+
+                            # Marginal Employer ESIC (3.25%) if eligible within ESIC ceiling
+                            esic_after = round(f17_punch_gross * 0.0325, 0) if (esic_cap_cfg <= 0 or f17_punch_gross <= esic_cap_cfg) else 0.0
+                            esic_before = round(earned_punch_gross * 0.0325, 0) if (esic_cap_cfg <= 0 or earned_punch_gross <= esic_cap_cfg) else 0.0
+                            emp_esic_cost = max(0.0, esic_after - esic_before)
+
+                        full_company_cost = round(extra_gross + emp_pf_cost + emp_esic_cost, 0)
+
                         is_posted_now = (wid_m in already_posted_excess_wids)
                         if is_posted_now:
                             default_act = "✅ Already Posted to Advance Ledger"
                         elif tot_att_d == 0:
                             default_act = "🔄 Sync Attendance to Form XVII (Missing Field Entry)"
                         else:
-                            default_act = "💸 Post Excess to Advance Ledger"
+                            default_act = "💸 Post Full Company Cost to Advance Ledger"
 
                         mismatch_candidates.append({
                             "Worker_ID": wid_m,
                             "Name": pm["Worker_Name"],
                             "Field_Days": tot_att_d,
                             "Form_XVII_Days": f17_d,
-                            "Form_XVII_Paid (₹)": f17_n,
-                            "Earned_Net (₹)": earned_net,
-                            "Excess_Amount (₹)": excess_amt,
+                            "Extra_Gross (₹)": extra_gross,
+                            "Emp_PF_ESIC (₹)": emp_pf_cost + emp_esic_cost,
+                            "Full_Company_Cost (₹)": full_company_cost,
                             "Action": default_act
                         })
 
@@ -4377,23 +4405,23 @@ def render_attendance_module(
                 if mismatch_candidates and not is_cur_month_locked and is_admin:
                     st.markdown("---")
                     with st.container(border=True):
-                        st.markdown("###### ⚖️ Selective Form XVII Mismatch & Excess Resolver")
+                        st.markdown("###### ⚖️ Selective Form XVII Mismatch & Full Company Cost Resolver")
                         st.caption(
-                            "Choose per worker: **Sync Attendance to Form XVII** (if field attendance was missed—no advance charged) "
-                            "or **Post Excess to Advance Ledger** (if actual attendance was lower than Form XVII payout—recovers excess next month)."
+                            "**Full Company Cost Recovery:** Recovers Extra Gross Wage + Employer PF (13%) + Employer ESIC (3.25%) into the Advance Ledger "
+                            "so the company bears zero statutory loss—or choose **Sync Attendance to Form XVII** if field attendance was missed."
                         )
                         mm_df = pd.DataFrame(mismatch_candidates)
                         edited_mm_df = st.data_editor(
                             mm_df,
                             use_container_width=True,
                             hide_index=True,
-                            disabled=["Worker_ID", "Name", "Field_Days", "Form_XVII_Days", "Form_XVII_Paid (₹)", "Earned_Net (₹)", "Excess_Amount (₹)"],
+                            disabled=["Worker_ID", "Name", "Field_Days", "Form_XVII_Days", "Extra_Gross (₹)", "Emp_PF_ESIC (₹)", "Full_Company_Cost (₹)"],
                             column_config={
                                 "Action": st.column_config.SelectboxColumn(
                                     "Action",
                                     options=[
                                         "🔄 Sync Attendance to Form XVII (Missing Field Entry)",
-                                        "💸 Post Excess to Advance Ledger",
+                                        "💸 Post Full Company Cost to Advance Ledger",
                                         "✅ Already Posted to Advance Ledger",
                                         "⏭️ Ignore / Keep As-Is"
                                     ],
@@ -4489,7 +4517,7 @@ def render_attendance_module(
 
                                 for idx_a, ar in post_adv_rows.iterrows():
                                     a_wid = str(ar["Worker_ID"]).strip()
-                                    ex_amt = float(pd.to_numeric(ar["Excess_Amount (₹)"], errors="coerce") or 0.0)
+                                    ex_amt = float(pd.to_numeric(ar["Full_Company_Cost (₹)"], errors="coerce") or 0.0)
                                     if ex_amt <= 0 or a_wid not in w_lookup_all:
                                         continue
 
@@ -4522,7 +4550,7 @@ def render_attendance_module(
                             if att_synced_cnt > 0 or adv_posted_cnt > 0:
                                 st.session_state[f"mm_flash_msg_{target_ym}"] = (
                                     f"Done! Synced attendance for **{att_synced_cnt} worker(s)** and posted **₹{adv_posted_tot:,.0f}** "
-                                    f"excess advance across **{adv_posted_cnt} worker(s)** (dated `{next_m_first_dt if adv_posted_cnt > 0 else target_ym}`)."
+                                    f"full company cost across **{adv_posted_cnt} worker(s)** (dated `{next_m_first_dt if adv_posted_cnt > 0 else target_ym}`)."
                                 )
                                 st.rerun()
                             else:
