@@ -2537,7 +2537,7 @@ def render_attendance_module(
                     mime=roster_mime,
                     type="secondary"
                 )
-                # 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
+# 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
     elif current_view == "Daily Muster Roll (Field Attendance)":
         st.markdown("#### Daily Field Muster Roll")
         st.caption("Daily Entry, Worker-Wise Full Month Calendar, Bulk Monthly Excel Upload, and 90-Day Audit Trail")
@@ -3767,40 +3767,61 @@ def render_attendance_module(
                         st.dataframe(parsed_16[["Worker_Name", "Father_Husband_Name", "Punch_Days_Count"]].head(10), use_container_width=True, hide_index=True)
 
                         if st.button("🔄 Sync Form XVI & Auto-Correct Muster Roll", type="primary", use_container_width=True):
+                            def _norm_ymd(d_val):
+                                s = clean_excel_cell(d_val)
+                                if not s:
+                                    return ""
+                                m1 = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+                                if m1:
+                                    return f"{int(m1.group(1)):04d}-{int(m1.group(2)):02d}-{int(m1.group(3)):02d}"
+                                m2 = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
+                                if m2:
+                                    return f"{int(m2.group(3)):04d}-{int(m2.group(2)):02d}-{int(m2.group(1)):02d}"
+                                return s[:10]
+
                             full_m_all = load_fn("muster_roll")
-                            if not full_m_all.empty and "Duty_Location" in full_m_all.columns:
-                                full_m_all["Duty_Location"] = full_m_all["Duty_Location"].apply(normalize_duty_type)
+                            if not full_m_all.empty:
+                                if "Duty_Location" in full_m_all.columns:
+                                    full_m_all["Duty_Location"] = full_m_all["Duty_Location"].apply(normalize_duty_type)
+                                if "Date" in full_m_all.columns:
+                                    full_m_all["Date"] = full_m_all["Date"].apply(_norm_ymd)
 
                             f16_rows_to_save = []
                             upgraded_to_punch_cnt = 0
                             downgraded_to_nonpunch_cnt = 0
                             synced_worker_dates = {}
+                            synced_worker_counts = {}
 
                             for idx16, r16 in parsed_16.iterrows():
                                 wn_up = normalize_name_key(r16["Worker_Name"])
                                 fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
-                                p_dates = [d.strip() for d in str(r16["Punch_Dates_List"]).split(",") if d.strip()]
+                                p_dates = [_norm_ymd(d) for d in str(r16["Punch_Dates_List"]).split(",") if _norm_ymd(d)]
                                 matched_wid = resolved_f16_wids.get(idx16, "")
+                                p_cnt_16 = float(r16["Punch_Days_Count"])
 
                                 f16_rows_to_save.append({
                                     "Wages_Period": target_ym,
                                     "Worker_ID": matched_wid,
                                     "Worker_Name": wn_up,
                                     "Father_Husband_Name": fn_up,
-                                    "Punch_Days_Count": float(r16["Punch_Days_Count"]),
+                                    "Punch_Days_Count": p_cnt_16,
                                     "Punch_Dates_List": ",".join(p_dates),
                                     "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                                 })
 
                                 if matched_wid:
                                     synced_worker_dates.setdefault(matched_wid, set()).update(p_dates)
+                                    synced_worker_counts[matched_wid] = synced_worker_counts.get(matched_wid, 0.0) + p_cnt_16
 
                             if not full_m_all.empty and "Worker_ID" in full_m_all.columns and "Date" in full_m_all.columns:
+                                full_m_all["_wid_clean"] = full_m_all["Worker_ID"].astype(str).str.strip()
+
+                                # 1. Upgrade exact Form XVI dates from Non-Punch -> Punch
                                 for m_wid, valid_p_dates in synced_worker_dates.items():
                                     if valid_p_dates:
                                         mask_up = (
-                                            (full_m_all["Worker_ID"].astype(str) == m_wid) &
-                                            (full_m_all["Date"].astype(str).isin(valid_p_dates)) &
+                                            (full_m_all["_wid_clean"] == m_wid) &
+                                            (full_m_all["Date"].isin(valid_p_dates)) &
                                             (full_m_all["Duty_Location"] == "Non-Punch")
                                         )
                                         up_n = int(mask_up.sum())
@@ -3812,23 +3833,55 @@ def render_attendance_module(
                                             )
                                             upgraded_to_punch_cnt += up_n
 
+                                # 2. Fallback: If a worker still has Non-Punch present days in target_ym up to their Form XVI certified count, upgrade them to Punch
+                                for m_wid, target_p_days in synced_worker_counts.items():
+                                    cur_p_mask = (
+                                        (full_m_all["_wid_clean"] == m_wid) &
+                                        (full_m_all["Date"].str.startswith(target_ym)) &
+                                        (full_m_all["Duty_Location"] == "Punch") &
+                                        (full_m_all["Attendance"].isin(["P", "HD"]))
+                                    )
+                                    cur_p_cnt = float(len(full_m_all[cur_p_mask & (full_m_all["Attendance"] == "P")])) + (0.5 * float(len(full_m_all[cur_p_mask & (full_m_all["Attendance"] == "HD")])))
+                                    deficit = target_p_days - cur_p_cnt
+                                    if deficit > 0.1:
+                                        np_cand_idx = full_m_all[
+                                            (full_m_all["_wid_clean"] == m_wid) &
+                                            (full_m_all["Date"].str.startswith(target_ym)) &
+                                            (full_m_all["Duty_Location"] == "Non-Punch") &
+                                            (full_m_all["Attendance"].isin(["P", "HD"]))
+                                        ].index.tolist()
+                                        take_n = min(len(np_cand_idx), int(round(deficit)))
+                                        if take_n > 0:
+                                            chosen_idx = np_cand_idx[:take_n]
+                                            mask_def = full_m_all.index.isin(chosen_idx)
+                                            full_m_all = safe_update_df_rows(
+                                                full_m_all,
+                                                mask_def,
+                                                {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI Count"}
+                                            )
+                                            upgraded_to_punch_cnt += take_n
+
+                                # 3. Downgrade unverified Punch -> Non-Punch if absent in Form XVI
                                 for _, wr in w_master.iterrows():
                                     chk_wid = str(wr["Worker_ID"]).strip()
                                     valid_dates_for_w = synced_worker_dates.get(chk_wid, set())
-                                    mask_down = (
-                                        (full_m_all["Worker_ID"].astype(str).str.strip() == chk_wid) &
-                                        (full_m_all["Date"].astype(str).str.startswith(target_ym)) &
-                                        (full_m_all["Duty_Location"] == "Punch") &
-                                        (~full_m_all["Date"].astype(str).isin(valid_dates_for_w))
-                                    )
-                                    down_n = int(mask_down.sum())
-                                    if down_n > 0:
-                                        full_m_all = safe_update_df_rows(
-                                            full_m_all,
-                                            mask_down,
-                                            {"Duty_Location": "Non-Punch", "Remarks": "Auto-Converted to Non-Punch (Absent in Form XVI)"}
+                                    if valid_dates_for_w:
+                                        mask_down = (
+                                            (full_m_all["_wid_clean"] == chk_wid) &
+                                            (full_m_all["Date"].str.startswith(target_ym)) &
+                                            (full_m_all["Duty_Location"] == "Punch") &
+                                            (~full_m_all["Date"].isin(valid_dates_for_w))
                                         )
-                                        downgraded_to_nonpunch_cnt += down_n
+                                        down_n = int(mask_down.sum())
+                                        if down_n > 0:
+                                            full_m_all = safe_update_df_rows(
+                                                full_m_all,
+                                                mask_down,
+                                                {"Duty_Location": "Non-Punch", "Remarks": "Auto-Converted to Non-Punch (Absent in Form XVI)"}
+                                            )
+                                            downgraded_to_nonpunch_cnt += down_n
+
+                                full_m_all = full_m_all.drop(columns=["_wid_clean"], errors="ignore")
 
                             if upgraded_to_punch_cnt > 0 or downgraded_to_nonpunch_cnt > 0:
                                 save_fn("muster_roll", full_m_all[MUSTER_ROLL_COLS])
@@ -4020,6 +4073,40 @@ def render_attendance_module(
                                         key=f"f17_dup_res_{idx17}"
                                     )
                                     resolved_f17_wids[idx17] = opt_map[chosen_17]
+
+                            # Cross-check diagnostics: Unmapped Master Register rows & Form XVI vs Form XVII missing workers
+                            unmapped_17_preview = []
+                            for idx17, xr in x_df.iterrows():
+                                if not resolved_f17_wids.get(idx17, ""):
+                                    unmapped_17_preview.append({
+                                        "Form_XVII_Name": xr.get(name_col_guess, ""),
+                                        "Approved_Days": xr.get("Approved_Days", ""),
+                                        "Net_Amount_Paid": xr.get(net_col, "")
+                                    })
+                            if unmapped_17_preview:
+                                st.error(f"🚨 **{len(unmapped_17_preview)} Form XVII row(s)** did not match any Employee in Master Register:")
+                                st.dataframe(pd.DataFrame(unmapped_17_preview), use_container_width=True, hide_index=True)
+
+                            if not f16_month_df.empty:
+                                f17_matched_ids = {v for v in resolved_f17_wids.values() if v}
+                                f17_clean_names = {normalize_name_key(v) for v in x_df[name_col_guess].tolist()} if name_col_guess else set()
+                                missing_from_17 = []
+                                for _, r16_chk in f16_month_df.iterrows():
+                                    w16_id = str(r16_chk.get("Worker_ID", "")).strip()
+                                    w16_nm = normalize_name_key(r16_chk.get("Worker_Name", ""))
+                                    w16_days = float(pd.to_numeric(r16_chk.get("Punch_Days_Count", 0), errors="coerce") or 0)
+                                    in_17_by_id = (w16_id != "" and w16_id in f17_matched_ids)
+                                    in_17_by_nm = (w16_nm != "" and w16_nm in f17_clean_names)
+                                    if not in_17_by_id and not in_17_by_nm:
+                                        missing_from_17.append({
+                                            "Worker_ID": w16_id or "Unmapped",
+                                            "Worker_Name": w16_nm,
+                                            "Father_Husband_Name": r16_chk.get("Father_Husband_Name", ""),
+                                            "Form_XVI_Days": w16_days
+                                        })
+                                if missing_from_17:
+                                    st.warning(f"🔎 **In Form XVI but Missing in Form XVII ({len(missing_from_17)} Worker):**")
+                                    st.dataframe(pd.DataFrame(missing_from_17), use_container_width=True, hide_index=True)
 
                             st.dataframe(x_df.head(8), use_container_width=True, hide_index=True)
 
