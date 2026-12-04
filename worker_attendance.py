@@ -1569,6 +1569,7 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     pdf.cell(170, 5.5, "BANK DETAILS", align="C", ln=True)
     pdf.cell(170, 5.5, letter_subtitle, align="C", ln=True)
 
+    records_list = sorted(records_list, key=lambda x: str(x.get("NAME", "")).strip().upper())
     pdf.ln(4)
     total_amount = sum([float(r.get("AMOUNT", 0.0) or 0.0) for r in records_list])
     pdf.set_font("Helvetica", "B", 9.5)
@@ -4641,14 +4642,14 @@ def render_attendance_module(
                 if f17_boi_batch and FPDF_AVAILABLE:
                     st.download_button(
                         label=f"📥 Download Form XVII BOI Letter ({len(f17_boi_batch)} Workers • ₹{tot_f17_boi:,.0f})",
-                        data=generate_bank_authority_letter_pdf("BOI", f17_boi_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: Transfer of Form XVII Wages ({wage_period_str}) to below A/C"),
+                        data=generate_bank_authority_letter_pdf("BOI", f17_boi_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: Transfer of Wages ({wage_period_str}) to below A/C"),
                         file_name=f"FormXVII_BOI_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
                     )
             with dl_c2:
                 if f17_neft_batch and FPDF_AVAILABLE:
                     st.download_button(
                         label=f"📥 Download Form XVII NEFT Letter ({len(f17_neft_batch)} Workers • ₹{tot_f17_neft:,.0f})",
-                        data=generate_bank_authority_letter_pdf("NEFT", f17_neft_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: NEFT Transfer of Form XVII Wages ({wage_period_str}) to below A/C"),
+                        data=generate_bank_authority_letter_pdf("NEFT", f17_neft_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: NEFT Transfer of Wages ({wage_period_str}) to below A/C"),
                         file_name=f"FormXVII_NEFT_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
                     )
 
@@ -4673,14 +4674,14 @@ def render_attendance_module(
                     if np_boi_batch and FPDF_AVAILABLE:
                         st.download_button(
                             label=f"📥 Download Non-Punch / Top-Up BOI Letter ({len(np_boi_batch)} Workers • ₹{tot_np_boi:,.0f})",
-                            data=generate_bank_authority_letter_pdf("BOI", np_boi_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: Transfer of Balance / Non-Punch Wages ({wage_period_str}) to below A/C"),
+                            data=generate_bank_authority_letter_pdf("BOI", np_boi_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: Transfer of Wages ({wage_period_str}) to below A/C"),
                             file_name=f"NonPunch_TopUp_BOI_Letter_{wage_period_str}.pdf", mime="application/pdf", type="secondary", use_container_width=True
                         )
                 with ndl_c2:
                     if np_neft_batch and FPDF_AVAILABLE:
                         st.download_button(
                             label=f"📥 Download Non-Punch / Top-Up NEFT Letter ({len(np_neft_batch)} Workers • ₹{tot_np_neft:,.0f})",
-                            data=generate_bank_authority_letter_pdf("NEFT", np_neft_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: NEFT Transfer of Balance / Non-Punch Wages ({wage_period_str}) to below A/C"),
+                            data=generate_bank_authority_letter_pdf("NEFT", np_neft_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: NEFT Transfer of Wages ({wage_period_str}) to below A/C"),
                             file_name=f"NonPunch_TopUp_NEFT_Letter_{wage_period_str}.pdf", mime="application/pdf", type="secondary", use_container_width=True
                         )
 
