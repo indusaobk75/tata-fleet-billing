@@ -521,7 +521,8 @@ def snap_pdf_row_to_master(raw_wname, raw_fname, w_master_df):
 
     w_col = _collapse_name_chars(w_clean)
     f_col = _collapse_name_chars(f_clean)
-    wf_sorted = "".join(sorted(w_col + f_col))
+    wf_col = w_col + f_col
+    wf_sorted = "".join(sorted(wf_col))
     w_fuz = _normalize_fuzzy_person_name(w_clean).replace(" ", "")
 
     exact_hits = []
@@ -543,8 +544,10 @@ def snap_pdf_row_to_master(raw_wname, raw_fname, w_master_df):
             exact_hits.append((m_wid, m_name, m_fath, m_fcol))
         elif w_fuz == m_nfuz:
             fuzzy_hits.append((m_wid, m_name, m_fath, m_fcol))
-        elif len(m_ncol) >= 6 and (m_ncol in w_col) and (not f_col or not m_fcol or m_fcol in f_col or f_col in m_fcol):
+        elif len(m_ncol) >= 6 and (m_ncol in w_col):
             sub_hits.append((m_wid, m_name, m_fath, m_fcol))
+        elif len(m_ncol) >= 8 and all(ch in wf_col for ch in m_ncol) and sum(min(wf_col.count(c), m_ncol.count(c)) for c in set(m_ncol)) >= len(m_ncol) - 1 and (not m_fcol or sum(min(wf_col.count(c), (m_ncol + m_fcol).count(c)) for c in set(m_ncol + m_fcol)) >= len(m_ncol + m_fcol) - 2):
+            anagram_hits.append((m_wid, m_name, m_fath, m_fcol))
         elif f_col and m_fcol and len(wf_sorted) >= 12 and wf_sorted == "".join(sorted(m_ncol + m_fcol)):
             anagram_hits.append((m_wid, m_name, m_fath, m_fcol))
 
