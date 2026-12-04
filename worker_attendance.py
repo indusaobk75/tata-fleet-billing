@@ -1220,16 +1220,48 @@ def classify_advance_category(payment_mode, remarks):
     return "Cash/UPI"
 
 
+def _norm_payroll_ymd(val):
+    s = clean_excel_cell(val)
+    if not s:
+        return ""
+    m1 = re.match(r"^(\d{4})[-/](\d{1,2})[-/](\d{1,2})", s)
+    if m1:
+        return f"{int(m1.group(1)):04d}-{int(m1.group(2)):02d}-{int(m1.group(3)):02d}"
+    m2 = re.match(r"^(\d{1,2})[-/](\d{1,2})[-/](\d{4})", s)
+    if m2:
+        return f"{int(m2.group(3)):04d}-{int(m2.group(2)):02d}-{int(m2.group(1)):02d}"
+    return s[:10]
+
+
 def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg=None, fuel_map=None):
     target_ym = f"{sel_year}-{month_num:02d}"
     fuel_lookup = fuel_map or {}
+
+    m_clean = muster_df.copy() if (muster_df is not None and not muster_df.empty) else pd.DataFrame()
+    if not m_clean.empty:
+        if "Date" in m_clean.columns:
+            m_clean["Date"] = m_clean["Date"].apply(_norm_payroll_ymd)
+        if "Worker_ID" in m_clean.columns:
+            m_clean["Worker_ID"] = m_clean["Worker_ID"].astype(str).str.strip()
+        if "Duty_Location" in m_clean.columns:
+            m_clean["Duty_Location"] = m_clean["Duty_Location"].apply(normalize_duty_type)
+        if "Attendance" in m_clean.columns:
+            m_clean["Attendance"] = m_clean["Attendance"].astype(str).str.strip().str.upper()
+
+    a_clean = adv_df.copy() if (adv_df is not None and not adv_df.empty) else pd.DataFrame()
+    if not a_clean.empty:
+        if "Date" in a_clean.columns:
+            a_clean["Date"] = a_clean["Date"].apply(_norm_payroll_ymd)
+        if "Worker_ID" in a_clean.columns:
+            a_clean["Worker_ID"] = a_clean["Worker_ID"].astype(str).str.strip()
+
     all_periods = set([target_ym])
-    if not adv_df.empty and "Date" in adv_df.columns:
-        for d in adv_df["Date"].astype(str):
+    if not a_clean.empty and "Date" in a_clean.columns:
+        for d in a_clean["Date"].astype(str):
             if len(d) >= 7 and d[:7] <= target_ym:
                 all_periods.add(d[:7])
-    if not muster_df.empty and "Date" in muster_df.columns:
-        for d in muster_df["Date"].astype(str):
+    if not m_clean.empty and "Date" in m_clean.columns:
+        for d in m_clean["Date"].astype(str):
             if len(d) >= 7 and d[:7] <= target_ym:
                 all_periods.add(d[:7])
     sorted_periods = sorted(list(all_periods))
@@ -1240,8 +1272,6 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
     for ym in sorted_periods:
         y_i = int(ym.split("-")[0])
         m_i = int(ym.split("-")[1])
-        p_start = f"{y_i}-{m_i:02d}-01"
-        p_end = f"{y_i}-{m_i:02d}-{calendar.monthrange(y_i, m_i)[1]:02d}"
         m_abbr = calendar.month_name[m_i][:3].lower()
         y_short = str(y_i)[-2:]
 
@@ -1250,11 +1280,11 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
             return (ym in s) or (f"{m_abbr}-{y_i}" in s) or (f"{m_abbr}-{y_short}" in s)
 
         tata_p_df = pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
-        if not tata_df.empty and "Wages_Period" in tata_df.columns:
+        if tata_df is not None and not tata_df.empty and "Wages_Period" in tata_df.columns:
             tata_p_df = tata_df[tata_df["Wages_Period"].apply(_p_match)]
 
         for _, w in w_master.iterrows():
-            wid = str(w["Worker_ID"])
+            wid = str(w["Worker_ID"]).strip()
             wname = str(w["Full_Name"])
             wfather = str(w.get("Father_Husband_Name", "")).strip()
             wdiv = str(w.get("Division", ""))
@@ -1271,10 +1301,8 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
 
             new_adv = 0.0
             adv_cat_totals = {"Cash/UPI": 0.0, "PPE/Tools": 0.0, "Fuel": 0.0, "Theft/Loss": 0.0}
-            if not adv_df.empty and "Date" in adv_df.columns and "Worker_ID" in adv_df.columns:
-                wa = adv_df[(adv_df["Worker_ID"].astype(str) == wid) &
-                            (adv_df["Date"].astype(str) >= p_start) &
-                            (adv_df["Date"].astype(str) <= p_end)]
+            if not a_clean.empty and "Date" in a_clean.columns and "Worker_ID" in a_clean.columns:
+                wa = a_clean[(a_clean["Worker_ID"] == wid) & (a_clean["Date"].str.startswith(ym))]
                 for _, a_rec in wa.iterrows():
                     amt_v = float(pd.to_numeric(a_rec.get("Amount", 0.0), errors="coerce") or 0.0)
                     if amt_v > 0:
@@ -1288,11 +1316,8 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
             non_punch_days = 0.0
             paid_leave_days = 0.0
             ot_hrs = 0.0
-            if not muster_df.empty and "Date" in muster_df.columns and "Worker_ID" in muster_df.columns:
-                wm = muster_df[(muster_df["Worker_ID"].astype(str) == wid) &
-                               (muster_df["Date"].astype(str) >= p_start) &
-                               (muster_df["Date"].astype(str) <= p_end)].copy()
-                wm["Duty_Location"] = wm["Duty_Location"].apply(normalize_duty_type)
+            if not m_clean.empty and "Date" in m_clean.columns and "Worker_ID" in m_clean.columns:
+                wm = m_clean[(m_clean["Worker_ID"] == wid) & (m_clean["Date"].str.startswith(ym))].copy()
 
                 wp = wm[wm["Duty_Location"] == "Punch"]
                 punch_days = len(wp[wp["Attendance"] == "P"]) + (len(wp[wp["Attendance"] == "HD"]) * 0.5)
