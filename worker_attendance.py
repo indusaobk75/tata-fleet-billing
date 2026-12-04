@@ -1440,7 +1440,7 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
 
             if wwtype == "MONTHLY_FIXED":
                 per_day_fixed = wrate / float(working_days_in_month)
-                total_paid_days = min(float(working_days_in_month), punch_days + non_punch_days + paid_leave_days)
+                total_paid_days = min(float(working_days_in_month), max(punch_days + non_punch_days + paid_leave_days, f17_days))
                 fuel_allowance_earned = round(min(monthly_fuel_cap, (monthly_fuel_cap / float(working_days_in_month)) * total_paid_days), 0) if (monthly_fuel_cap > 0 and total_paid_days > 0) else 0.0
                 base_gross = round(per_day_fixed * total_paid_days, 0)
                 gross_total = base_gross + fuel_allowance_earned
@@ -1455,9 +1455,10 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
                 total_net_payable = f17_net + non_punch_take_home
             else:
                 total_paid_days = punch_days + non_punch_days + paid_leave_days
-                eligible_fuel_days = min(float(working_days_in_month), total_paid_days)
+                effective_present_days = max(total_paid_days, f17_days)
+                eligible_fuel_days = min(float(working_days_in_month), effective_present_days)
                 fuel_allowance_earned = round(min(monthly_fuel_cap, (monthly_fuel_cap / float(working_days_in_month)) * eligible_fuel_days), 0) if (monthly_fuel_cap > 0 and eligible_fuel_days > 0) else 0.0
-
+                
                 punch_gross = round(punch_days * wrate, 0)
                 ot_pay = (wrate / 8.0) * ot_hrs
                 non_punch_gross = round(((non_punch_days + paid_leave_days) * wrate) + ot_pay + fuel_allowance_earned, 0)
