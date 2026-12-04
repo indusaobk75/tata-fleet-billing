@@ -489,6 +489,13 @@ def normalize_name_key(val):
     return re.sub(r"\s+", " ", clean_excel_cell(val).upper())
 
 
+def _normalize_fuzzy_person_name(val):
+    s = normalize_name_key(val)
+    s = re.sub(r"([A-Z])\1+", r"\1", s)
+    s = s.replace("EE", "I").replace("OO", "U")
+    return s
+
+
 def count_working_days_for_worker(year_val, month_val, week_off_day):
     days_in_m = calendar.monthrange(year_val, month_val)[1]
     wo_norm = normalize_week_off(week_off_day)
@@ -608,7 +615,6 @@ def get_active_ppe_policies_df(load_fn):
 
 
 def get_fuel_allowance_map(load_fn):
-    """Returns dict {Worker_ID: Monthly_Fuel_Allowance_Float} from 'worker_fuel_allowances' sheet."""
     f_map = {}
     try:
         df = load_fn("worker_fuel_allowances")
@@ -961,7 +967,7 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
             if day_col_map:
                 for d_num in sorted(day_col_map.keys()):
                     val = clean_excel_cell(row.get(day_col_map[d_num], "")).upper()
-                    if val in ["P", "PRESENT", "1", "1.0", "HD", "HALF", "P/2", "IN", "NH", "NHP"]:
+                    if val in ["P", "PRESENT", "1", "1.0", "HD", "HALF", "P/2", "IN", "NH", "NHP", "FLP"]:
                         punch_dates.append(f"{target_ym}-{d_num:02d}")
             elif "Punch_Dates_List" in df.columns:
                 raw_list = clean_excel_cell(row.get("Punch_Dates_List", ""))
@@ -985,102 +991,117 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
                 "Punch_Dates_List": ",".join(punch_dates)
             })
 
-    elif fname.endswith(".pdf") and PYPDF_AVAILABLE:
-        reader = pypdf.PdfReader(uploaded_file)
-        full_lines = []
-        ignore_kw = [
-            "FORM XVI", "MUSTER ROLL", "Name and address", "WAGES PERIOD",
-            "West Bokaro", "INDU SAO", "Serial No", "Father", "Husband",
-            "Name of", "Worker", "DATES", "Total", "Remark", "Attendan",
-            "Nature and location", "Principal Employer", "Establishment", "For the Month"
-        ]
-        for page in reader.pages:
-            txt = page.extract_text() or ""
-            for raw_ln in txt.split("\n"):
-                ln = raw_ln.strip()
-                if not ln:
-                    continue
-                if any(k.lower() in ln.lower() for k in ignore_kw):
-                    continue
-                if re.match(r"^(01|1\s+2\s+3\s+4|16\s+15|17\s+18|19\s+20)", ln):
-                    continue
-                full_lines.append(ln)
+    elif fname.endswith(".pdf"):
+        try:
+            import pdfplumber
+            has_plumber = True
+        except ImportError:
+            has_plumber = False
 
-        entries = []
-        cur_buf = []
-        for ln in full_lines:
-            if re.match(r"^\d{1,3}\s+[A-Za-z]", ln) and cur_buf:
-                entries.append(" ".join(cur_buf))
-                cur_buf = [ln]
-            else:
-                cur_buf.append(ln)
-        if cur_buf:
-            entries.append(" ".join(cur_buf))
+        if has_plumber:
+            uploaded_file.seek(0)
+            with pdfplumber.open(uploaded_file) as pdf:
+                for page in pdf.pages:
+                    words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
+                    if not words:
+                        continue
 
-        for ent in entries:
-            ent_clean = re.sub(r"\s+", " ", ent).strip()
-            g_match = re.search(r"\b(Male|Female)\b", ent_clean, re.IGNORECASE)
-            if not g_match:
-                continue
+                    day_x_centers = {}
+                    header_y_max = 0.0
+                    for w in words:
+                        txt_w = str(w["text"]).strip()
+                        if re.fullmatch(r"0?[1-9]|[12][0-9]|3[01]", txt_w) and float(w["top"]) < 230:
+                            d_val = int(txt_w)
+                            if 1 <= d_val <= max_days:
+                                cx = (float(w["x0"]) + float(w["x1"])) / 2.0
+                                if cx > 180:
+                                    day_x_centers[d_val] = cx
+                                    header_y_max = max(header_y_max, float(w["bottom"]))
 
-            prefix_part = ent_clean[:g_match.start()].strip()
-            suffix_part = ent_clean[g_match.end():].strip()
+                    if len(day_x_centers) < 15:
+                        continue
 
-            prefix_no_sl = re.sub(r"^\d{1,3}\s+", "", prefix_part).strip()
-            name_words = [w for w in prefix_no_sl.split() if not w.isdigit()]
-            if len(name_words) < 2:
-                continue
+                    min_grid_x = min(day_x_centers.values()) - 8.0
+                    max_grid_x = max(day_x_centers.values()) + 8.0
 
-            if len(name_words) == 2:
-                w_name = name_words[0].upper()
-                f_name = name_words[1].upper()
-            elif len(name_words) == 3:
-                w_name = " ".join(name_words[:2]).upper()
-                f_name = name_words[2].upper()
-            else:
-                w_name = " ".join(name_words[:-2]).upper()
-                f_name = " ".join(name_words[-2:]).upper()
+                    sex_words = [
+                        w for w in words
+                        if str(w["text"]).strip().lower() in ["male", "female"] and float(w["top"]) > header_y_max
+                    ]
+                    sex_words.sort(key=lambda x: float(x["top"]))
 
-            toks = suffix_part.split()
-            day_marks = []
-            tot_att_val = None
+                    for idx_s, sw in enumerate(sex_words):
+                        y_mid = (float(sw["top"]) + float(sw["bottom"])) / 2.0
+                        prev_mid = ((float(sex_words[idx_s - 1]["top"]) + float(sex_words[idx_s - 1]["bottom"])) / 2.0) if idx_s > 0 else header_y_max
+                        next_mid = ((float(sex_words[idx_s + 1]["top"]) + float(sex_words[idx_s + 1]["bottom"])) / 2.0) if idx_s + 1 < len(sex_words) else (float(page.height) - 20.0)
 
-            for idx_t, tk in enumerate(toks):
-                tk_up = tk.upper().rstrip(",.")
-                if tk_up in ["P", "NH", "NHP"]:
-                    day_marks.append("P")
-                elif tk_up in ["HD", "P/2"]:
-                    day_marks.append("HD")
-                elif tk_up in ["AB", "A", "0", "O", "40", "42", "20", "2", "Ο", "-"]:
-                    day_marks.append("A")
-                elif tk_up.isdigit() and 0 <= int(tk_up) <= 31 and len(day_marks) >= 15:
-                    tot_att_val = float(tk_up)
-                    break
+                        band_top = max(header_y_max + 1.0, (prev_mid + y_mid) / 2.0)
+                        band_bot = (y_mid + next_mid) / 2.0
 
-            p_rem = re.search(r"P\s*:\s*-?\s*(\d+)", suffix_part, re.IGNORECASE)
-            nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", suffix_part, re.IGNORECASE)
-            if p_rem:
-                calc_from_rem = float(p_rem.group(1)) + (float(nh_rem.group(1)) if nh_rem else 0.0)
-                if tot_att_val is None or tot_att_val == 0:
-                    tot_att_val = calc_from_rem
+                        band_words = [
+                            w for w in words
+                            if band_top <= ((float(w["top"]) + float(w["bottom"])) / 2.0) < band_bot
+                        ]
 
-            if tot_att_val is None:
-                tot_att_val = float(len([m for m in day_marks if m == "P"]) + 0.5 * len([m for m in day_marks if m == "HD"]))
+                        sex_x0 = float(sw["x0"])
+                        left_words = [w for w in band_words if float(w["x1"]) <= sex_x0 + 2.0 and float(w["x0"]) > 28.0]
+                        left_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
 
-            if tot_att_val <= 0:
-                continue
+                        if not left_words:
+                            continue
+                        x_split = min(w["x0"] for w in left_words) + ((sex_x0 - min(w["x0"] for w in left_words)) * 0.52)
+                        name_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) < x_split and not w["text"].strip().isdigit()]
+                        fath_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) >= x_split and not w["text"].strip().isdigit()]
 
-            punch_dates = []
-            for d_idx, mk in enumerate(day_marks[:max_days], start=1):
-                if mk in ["P", "HD"]:
-                    punch_dates.append(f"{target_ym}-{d_idx:02d}")
+                        w_name = normalize_name_key(" ".join(name_toks))
+                        f_name = normalize_name_key(" ".join(fath_toks))
+                        if not w_name or "TOTAL" in w_name:
+                            continue
 
-            parsed_records.append({
-                "Worker_Name": normalize_name_key(w_name),
-                "Father_Husband_Name": normalize_name_key(f_name),
-                "Punch_Days_Count": float(tot_att_val),
-                "Punch_Dates_List": ",".join(punch_dates)
-            })
+                        right_words = [w for w in band_words if float(w["x0"]) > max_grid_x]
+                        right_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
+
+                        cert_total_att = None
+                        for rw in right_words:
+                            rt = str(rw["text"]).strip()
+                            if rt.isdigit() and 0 <= int(rt) <= max_days:
+                                cert_total_att = float(rt)
+                                break
+
+                        right_txt = " ".join([w["text"].strip() for w in right_words])
+                        p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+                        flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+                        nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+
+                        rem_p_cnt = 0.0
+                        if p_rem:
+                            rem_p_cnt += float(p_rem.group(1))
+                        if flp_rem:
+                            rem_p_cnt += float(flp_rem.group(1))
+                        if nh_rem:
+                            rem_p_cnt += float(nh_rem.group(1))
+
+                        grid_words = [w for w in band_words if min_grid_x <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= max_grid_x]
+                        punch_days_set = set()
+                        for gw in grid_words:
+                            gt = str(gw["text"]).strip().upper().rstrip(",.")
+                            if gt in ["P", "FLP", "NH", "NHP", "HD", "P/2"]:
+                                g_cx = (float(gw["x0"]) + float(gw["x1"])) / 2.0
+                                nearest_d = min(day_x_centers.keys(), key=lambda d: abs(day_x_centers[d] - g_cx))
+                                if abs(day_x_centers[nearest_d] - g_cx) <= 10.0:
+                                    punch_days_set.add(nearest_d)
+
+                        final_count = cert_total_att if (cert_total_att is not None and cert_total_att > 0) else (rem_p_cnt if rem_p_cnt > 0 else float(len(punch_days_set)))
+                        if final_count <= 0:
+                            continue
+
+                        punch_dates = [f"{target_ym}-{d_n:02d}" for d_n in sorted(punch_days_set)]
+                        parsed_records.append({
+                            "Worker_Name": w_name,
+                            "Father_Husband_Name": f_name,
+                            "Punch_Days_Count": float(final_count),
+                            "Punch_Dates_List": ",".join(punch_dates)
+                        })
 
     return pd.DataFrame(parsed_records)
 
@@ -2461,8 +2482,7 @@ def render_attendance_module(
                     file_name=f"M_s_INDU_SAO_Master_Roster_{datetime.date.today().strftime('%Y%m%d')}.{roster_ext}",
                     mime=roster_mime,
                     type="secondary"
-                )
-                # 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
+                )# 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
     elif current_view == "Daily Muster Roll (Field Attendance)":
         st.markdown("#### Daily Field Muster Roll")
         st.caption("Daily Entry, Worker-Wise Full Month Calendar, Bulk Monthly Excel Upload, and 90-Day Audit Trail")
@@ -3044,7 +3064,6 @@ def render_attendance_module(
                         full_m_all = pd.DataFrame(columns=MUSTER_ROLL_COLS)
 
                     edited_wids_set = set(edited_matrix_df["Worker ID"].astype(str).str.strip().tolist())
-                    # Remove existing records for edited workers in this month and rebuild cleanly
                     full_m_all = full_m_all[
                         ~(
                             full_m_all["Worker_ID"].astype(str).str.strip().isin(edited_wids_set) &
@@ -3096,7 +3115,6 @@ def render_attendance_module(
                                 if new_att in ["P", "HD"]:
                                     active_days_for_ot.append(rec_obj)
 
-                        # Sync OT Hrs if Admin edited the total OT Hrs cell
                         old_ot_sum = sum(r["OT_Hours"] for r in worker_day_records)
                         if abs(new_ot_total - old_ot_sum) > 0.01:
                             changed_cells_cnt += 1
@@ -3502,9 +3520,9 @@ def render_attendance_module(
                 if not disp_adv.empty and "Txn_ID" in disp_adv.columns:
                     st.dataframe(disp_adv.iloc[::-1][["Date", "Worker_Name", "Amount", "Payment_Mode", "Supervisor", "Remarks"]].head(20), use_container_width=True, hide_index=True)
 
-    # 8. MONTHLY WAGES, FORM XVI + DUPLICATE RESOLVER, FORM XVII + DUPLICATE RESOLVER, FUEL ALLOWANCE, SLIPS & BANK LETTERS
+    # 8. MONTHLY WAGES, FORM XVI + XVII SYNC, PAYROLL, SLIPS, BANK LETTERS & FUEL ALLOWANCE
     elif current_view == "Monthly Wages & Payout Summary":
-        st.markdown("#### Monthly Wages, Biometric Audit, Salary Slips & Bank Letters")
+        st.markdown("#### Monthly Wages, Biometric Sync & Payouts")
         w_master_full = load_fn("worker_master")
         w_master = filter_workers_by_allowed_division(w_master_full, allowed_division if is_div_restricted else "All Divisions")
         muster_df = load_fn("muster_roll")
@@ -3534,398 +3552,8 @@ def render_attendance_module(
             s = str(val).strip().lower()
             return (target_ym in s) or (wage_period_str.lower() in s) or (target_short in s)
 
-        # --- OPTIONAL SELECTION BOX: MONTHLY FIXED FUEL ALLOWANCE (PRO-RATA) ---
-        with st.expander(f"⛽ Monthly Fixed Fuel Allowance Setup ({len(fuel_map)} Employees Configured • Pro-Rata)", expanded=False):
-            st.caption("Select employees who receive a fixed monthly fuel allowance (e.g., ₹1,500 or ₹2,000). Calculated automatically pro-rata based on working days present in the month.")
-            active_w_fuel = w_master[w_master["Status"].astype(str).str.upper() == "ACTIVE"].copy() if not w_master.empty else pd.DataFrame()
-            if not active_w_fuel.empty:
-                fuel_opt_map = {
-                    f"{r['Worker_ID']} — {r['Full_Name']} ({r['Division']})": r
-                    for _, r in active_w_fuel.iterrows()
-                }
-                default_fuel_labels = [
-                    lbl for lbl, r in fuel_opt_map.items() if str(r["Worker_ID"]).strip() in fuel_map
-                ]
-                sel_fuel_labels = st.multiselect(
-                    "Select Employees for Monthly Fuel Allowance",
-                    options=list(fuel_opt_map.keys()),
-                    default=default_fuel_labels,
-                    key="fuel_allw_multiselect"
-                )
-
-                if sel_fuel_labels:
-                    fuel_edit_rows = []
-                    for lbl in sel_fuel_labels:
-                        r = fuel_opt_map[lbl]
-                        wid_f = str(r["Worker_ID"]).strip()
-                        fuel_edit_rows.append({
-                            "Worker_ID": wid_f,
-                            "Worker_Name": str(r["Full_Name"]),
-                            "Division": str(r["Division"]),
-                            "Monthly_Fuel_Allowance": float(fuel_map.get(wid_f, 1500.0))
-                        })
-                    edited_fuel_df = st.data_editor(
-                        pd.DataFrame(fuel_edit_rows),
-                        use_container_width=True,
-                        hide_index=True,
-                        disabled=["Worker_ID", "Worker_Name", "Division"] if is_admin else True,
-                        column_config={
-                            "Monthly_Fuel_Allowance": st.column_config.NumberColumn("Monthly Fuel Cap (₹)", min_value=0.0, step=100.0)
-                        },
-                        key="fuel_allw_table_editor"
-                    )
-                else:
-                    edited_fuel_df = pd.DataFrame(columns=["Worker_ID", "Worker_Name", "Division", "Monthly_Fuel_Allowance"])
-
-                if is_admin:
-                    if st.button("💾 Save Fuel Allowance List", type="primary", key="btn_save_fuel_allw_list"):
-                        existing_fuel_df = load_fn("worker_fuel_allowances")
-                        scoped_wids_set = set(active_w_fuel["Worker_ID"].astype(str).str.strip().tolist())
-                        if not existing_fuel_df.empty and "Worker_ID" in existing_fuel_df.columns:
-                            kept_other_divs = existing_fuel_df[~existing_fuel_df["Worker_ID"].astype(str).str.strip().isin(scoped_wids_set)].copy()
-                        else:
-                            kept_other_divs = pd.DataFrame(columns=FUEL_ALLOWANCE_COLS)
-
-                        now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                        new_fuel_records = []
-                        for _, fr in edited_fuel_df.iterrows():
-                            amt_f = float(pd.to_numeric(fr.get("Monthly_Fuel_Allowance", 0.0), errors="coerce") or 0.0)
-                            if amt_f > 0:
-                                new_fuel_records.append({
-                                    "Worker_ID": str(fr["Worker_ID"]).strip(),
-                                    "Worker_Name": str(fr["Worker_Name"]).strip(),
-                                    "Division": str(fr["Division"]).strip(),
-                                    "Monthly_Fuel_Allowance": amt_f,
-                                    "Updated_By": current_user,
-                                    "Updated_At": now_ts
-                                })
-
-                        final_fuel_save = pd.concat([kept_other_divs, pd.DataFrame(new_fuel_records)], ignore_index=True)
-                        if final_fuel_save.empty:
-                            final_fuel_save = pd.DataFrame(columns=FUEL_ALLOWANCE_COLS)
-                        if save_fn("worker_fuel_allowances", final_fuel_save[FUEL_ALLOWANCE_COLS]):
-                            st.success(f"Saved Fuel Allowance for {len(new_fuel_records)} employee(s)!")
-                            st.rerun()
-
         f16_month_df = f16_df[f16_df["Wages_Period"].apply(period_matches)].copy() if (not f16_df.empty and "Wages_Period" in f16_df.columns) else pd.DataFrame(columns=TATA_FORM_XVI_COLS)
         is_f16_uploaded_for_month = (not f16_month_df.empty)
-
-        with st.expander(f"📋 Step 1: Import Tata Steel FORM XVI (Biometric Muster Roll) — {'✅ Synced' if is_f16_uploaded_for_month else '⚠️ Required First'}", expanded=(not is_f16_uploaded_for_month)):
-            st.caption("Parses Form XVI PDF/Excel, skips 0-attendance workers, auto-matches Father/Husband Name, and prompts Duplicate Name Resolver if needed.")
-            xvi_file = st.file_uploader("Upload Tata Steel Form XVI (PDF / CSV / XLSX)", type=["pdf", "csv", "xlsx"], key="f16_uploader")
-            if xvi_file:
-                parsed_16 = parse_tata_form_xvi_file(xvi_file, target_ym)
-                if parsed_16.empty:
-                    st.error("Unable to parse active worker punch records from this Form XVI file.")
-                else:
-                    full_w_all = load_fn("worker_master")
-                    st.success(f"Extracted {len(parsed_16)} active workers (zero-attendance workers skipped) • Total Days: {parsed_16['Punch_Days_Count'].sum():.0f}")
-
-                    resolved_f16_wids = {}
-                    ambiguous_f16_rows = []
-
-                    for idx16, r16 in parsed_16.iterrows():
-                        wn_up = normalize_name_key(r16["Worker_Name"])
-                        fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
-
-                        wm_hits = full_w_all[full_w_all["Full_Name"].apply(normalize_name_key) == wn_up] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
-                        same_in_pdf = len(parsed_16[parsed_16["Worker_Name"].apply(normalize_name_key) == wn_up])
-
-                        if len(wm_hits) == 1 and same_in_pdf == 1:
-                            resolved_f16_wids[idx16] = str(wm_hits.iloc[0]["Worker_ID"])
-                        elif len(wm_hits) > 1 and fn_up:
-                            f_hits = wm_hits[wm_hits["Father_Husband_Name"].apply(normalize_name_key) == fn_up]
-                            if len(f_hits) == 1:
-                                resolved_f16_wids[idx16] = str(f_hits.iloc[0]["Worker_ID"])
-                            else:
-                                ambiguous_f16_rows.append((idx16, r16, wm_hits))
-                        elif len(wm_hits) > 1 or same_in_pdf > 1:
-                            ambiguous_f16_rows.append((idx16, r16, wm_hits if not wm_hits.empty else full_w_all))
-                        else:
-                            resolved_f16_wids[idx16] = ""
-
-                    if ambiguous_f16_rows:
-                        st.warning(f"⚠️ **Duplicate Name Resolver ({len(ambiguous_f16_rows)} Ambiguous Records):** Select the exact Worker ID for each same-name entry below before syncing:")
-                        for idx16, r16, cand_df in ambiguous_f16_rows:
-                            opt_map = {"-- Skip / Unmapped --": ""}
-                            for _, cw in cand_df.iterrows():
-                                f_lbl = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
-                                opt_map[f"{cw['Worker_ID']} — {cw['Full_Name']}{f_lbl} ({cw['Designation']})"] = str(cw["Worker_ID"])
-                            chosen_opt = st.selectbox(
-                                f"PDF Row: **{r16['Worker_Name']}** | Father/Husband in PDF: **{r16.get('Father_Husband_Name') or 'N/A'}** | Punch Days: **{r16['Punch_Days_Count']:.0f}**",
-                                list(opt_map.keys()),
-                                key=f"f16_dup_res_{idx16}"
-                            )
-                            resolved_f16_wids[idx16] = opt_map[chosen_opt]
-
-                    st.dataframe(parsed_16[["Worker_Name", "Father_Husband_Name", "Punch_Days_Count"]].head(10), use_container_width=True, hide_index=True)
-
-            if st.button("🔄 Sync Form XVI & Auto-Correct Muster Roll", type="primary", use_container_width=True):
-                        full_m_all = load_fn("muster_roll")
-                        if not full_m_all.empty and "Duty_Location" in full_m_all.columns:
-                            full_m_all["Duty_Location"] = full_m_all["Duty_Location"].apply(normalize_duty_type)
-
-                        f16_rows_to_save = []
-                        upgraded_to_punch_cnt = 0
-                        downgraded_to_nonpunch_cnt = 0
-                        synced_worker_dates = {}
-
-                        for idx16, r16 in parsed_16.iterrows():
-                            wn_up = normalize_name_key(r16["Worker_Name"])
-                            fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
-                            p_dates = [d.strip() for d in str(r16["Punch_Dates_List"]).split(",") if d.strip()]
-                            matched_wid = resolved_f16_wids.get(idx16, "")
-
-                            f16_rows_to_save.append({
-                                "Wages_Period": target_ym,
-                                "Worker_ID": matched_wid,
-                                "Worker_Name": wn_up,
-                                "Father_Husband_Name": fn_up,
-                                "Punch_Days_Count": float(r16["Punch_Days_Count"]),
-                                "Punch_Dates_List": ",".join(p_dates),
-                                "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                            })
-
-                            if matched_wid:
-                                synced_worker_dates.setdefault(matched_wid, set()).update(p_dates)
-
-                        if not full_m_all.empty and "Worker_ID" in full_m_all.columns and "Date" in full_m_all.columns:
-                            # 1. Upgrade Non-Punch -> Punch where biometric punch exists in Form XVI
-                            for m_wid, valid_p_dates in synced_worker_dates.items():
-                                if valid_p_dates:
-                                    mask_up = (
-                                        (full_m_all["Worker_ID"].astype(str) == m_wid) &
-                                        (full_m_all["Date"].astype(str).isin(valid_p_dates)) &
-                                        (full_m_all["Duty_Location"] == "Non-Punch")
-                                    )
-                                    up_n = int(mask_up.sum())
-                                    if up_n > 0:
-                                        full_m_all = safe_update_df_rows(
-                                            full_m_all,
-                                            mask_up,
-                                            {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI"}
-                                        )
-                                        upgraded_to_punch_cnt += up_n
-
-                            # 2. Downgrade unverified Punch -> Non-Punch for any date absent in Form XVI
-                            for _, wr in w_master.iterrows():
-                                chk_wid = str(wr["Worker_ID"]).strip()
-                                valid_dates_for_w = synced_worker_dates.get(chk_wid, set())
-                                mask_down = (
-                                    (full_m_all["Worker_ID"].astype(str).str.strip() == chk_wid) &
-                                    (full_m_all["Date"].astype(str).str.startswith(target_ym)) &
-                                    (full_m_all["Duty_Location"] == "Punch") &
-                                    (~full_m_all["Date"].astype(str).isin(valid_dates_for_w))
-                                )
-                                down_n = int(mask_down.sum())
-                                if down_n > 0:
-                                    full_m_all = safe_update_df_rows(
-                                        full_m_all,
-                                        mask_down,
-                                        {"Duty_Location": "Non-Punch", "Remarks": "Auto-Converted to Non-Punch (Absent in Form XVI)"}
-                                    )
-                                    downgraded_to_nonpunch_cnt += down_n
-
-                        if upgraded_to_punch_cnt > 0 or downgraded_to_nonpunch_cnt > 0:
-                            save_fn("muster_roll", full_m_all[MUSTER_ROLL_COLS])
-
-                        other_f16 = f16_df[~f16_df["Wages_Period"].apply(period_matches)].copy() if (not f16_df.empty and "Wages_Period" in f16_df.columns) else pd.DataFrame(columns=TATA_FORM_XVI_COLS)
-                        final_f16 = pd.concat([other_f16, pd.DataFrame(f16_rows_to_save)], ignore_index=True)
-
-                        if save_fn("tata_form_xvi", final_f16[TATA_FORM_XVI_COLS]):
-                            st.success(
-                                f"Form XVI synchronized for {wage_period_str}! "
-                                f"Upgraded {upgraded_to_punch_cnt} 'Non-Punch' → 'Punch' | "
-                                f"Converted {downgraded_to_nonpunch_cnt} unverified 'Punch' → 'Non-Punch'."
-                            )
-                            st.rerun()
-
-        if is_f16_uploaded_for_month:
-            with st.expander("🚨 Form XVI Biometric Audit & Ghost Punch Discrepancy Report", expanded=False):
-                audit_rows = []
-                m_ym = muster_df[muster_df["Date"].astype(str).str.startswith(target_ym)].copy() if (not muster_df.empty and "Date" in muster_df.columns) else pd.DataFrame()
-                if not m_ym.empty:
-                    m_ym["Duty_Location"] = m_ym["Duty_Location"].apply(normalize_duty_type)
-
-                for _, wr in w_master.iterrows():
-                    wid = str(wr["Worker_ID"])
-                    wn = normalize_name_key(wr["Full_Name"])
-                    f16_hit = f16_month_df[f16_month_df["Worker_ID"].astype(str).str.strip() == wid]
-                    if f16_hit.empty:
-                        same_cnt = len(w_master[w_master["Full_Name"].apply(normalize_name_key) == wn])
-                        if same_cnt <= 1:
-                            f16_hit = f16_month_df[f16_month_df["Worker_Name"].apply(normalize_name_key) == wn]
-
-                    f16_dates = set()
-                    f16_tot_days = 0.0
-                    if not f16_hit.empty:
-                        f16_tot_days = float(pd.to_numeric(f16_hit["Punch_Days_Count"], errors="coerce").fillna(0.0).sum())
-                        for dl in f16_hit["Punch_Dates_List"].astype(str):
-                            for d_item in dl.split(","):
-                                if d_item.strip():
-                                    f16_dates.add(d_item.strip())
-
-                    sup_punch_dates = set()
-                    sup_punch_days = 0.0
-                    if not m_ym.empty:
-                        wm_p = m_ym[(m_ym["Worker_ID"].astype(str) == wid) & (m_ym["Duty_Location"] == "Punch") & (m_ym["Attendance"].isin(["P", "HD"]))]
-                        sup_punch_dates = set(wm_p["Date"].astype(str).tolist())
-                        sup_punch_days = len(wm_p[wm_p["Attendance"] == "P"]) + (len(wm_p[wm_p["Attendance"] == "HD"]) * 0.5)
-
-                    if f16_tot_days == 0 and sup_punch_days == 0:
-                        continue
-
-                    ghost_dates = sorted(list(sup_punch_dates - f16_dates)) if f16_dates else []
-                    missing_field_dates = sorted(list(f16_dates - sup_punch_dates)) if f16_dates else []
-
-                    if f16_tot_days == sup_punch_days and not ghost_dates:
-                        aud_status = "🟢 Verified Match"
-                    elif sup_punch_days > f16_tot_days:
-                        aud_status = f"🔴 Ghost Punch Alert (+{sup_punch_days - f16_tot_days:.1f} d unverified)"
-                    else:
-                        aud_status = f"🟡 Missing in Field Log ({f16_tot_days - sup_punch_days:+.1f} d)"
-
-                    audit_rows.append({
-                        "Worker ID": wid,
-                        "Employee Name": wn,
-                        "Form XVI Punch": f16_tot_days,
-                        "Field Punch": sup_punch_days,
-                        "Audit Status": aud_status,
-                        "Ghost Punch Dates (Absent in Form XVI)": ", ".join([d[-2:] for d in ghost_dates]) if ghost_dates else "—",
-                        "Missing Field Dates (Present in Form XVI)": ", ".join([d[-2:] for d in missing_field_dates]) if missing_field_dates else "—"
-                    })
-
-                if audit_rows:
-                    st.dataframe(pd.DataFrame(audit_rows), use_container_width=True, hide_index=True)
-                else:
-                    st.info("No biometric punch discrepancies detected for this period.")
-
-        if not is_f16_uploaded_for_month:
-            st.warning(f"⚠️ **Action Required:** Please upload and sync **Tata Steel Form XVI (Biometric Muster Roll)** for **{wage_period_str}** in Step 1 above before importing Form XVII.")
-        else:
-            with st.expander("📥 Step 2: Import Tata Steel FORM XVII (Register of Wages)", expanded=tata_df.empty):
-                xvii_file = st.file_uploader("Upload Form XVII (PDF / CSV / XLSX)", type=["pdf", "csv", "xlsx"], key="f17_uploader")
-                if xvii_file:
-                    x_df = pd.DataFrame()
-                    if xvii_file.name.lower().endswith(".pdf"):
-                        if PYPDF_AVAILABLE:
-                            x_df = parse_tata_form_xvii_pdf(xvii_file)
-                    elif xvii_file.name.lower().endswith(".csv"):
-                        x_df = pd.read_csv(xvii_file, dtype=str)
-                        x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
-                    else:
-                        xl = pd.ExcelFile(xvii_file)
-                        target_sheet = xl.sheet_names[0]
-                        for s_name in xl.sheet_names:
-                            temp_df = xl.parse(s_name, nrows=2)
-                            clean_cols = [str(c).strip().replace(" ", "_") for c in temp_df.columns]
-                            if "Net_Amount_Paid" in clean_cols or "Net_Amount" in clean_cols:
-                                target_sheet = s_name
-                                break
-                        x_df = xl.parse(target_sheet, dtype=str)
-                        x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
-
-                    if not x_df.empty and ("Net_Amount_Paid" in x_df.columns or "Net_Amount" in x_df.columns):
-                        net_col = "Net_Amount_Paid" if "Net_Amount_Paid" in x_df.columns else "Net_Amount"
-                        name_col_guess = "Worker_Name" if "Worker_Name" in x_df.columns else ("Name_of_Workman" if "Name_of_Workman" in x_df.columns else ("Name" if "Name" in x_df.columns else None))
-                        if name_col_guess:
-                            x_df = x_df[~x_df[name_col_guess].astype(str).str.upper().str.contains("TOTAL", na=False)].reset_index(drop=True)
-
-                        net_sum = pd.to_numeric(x_df[net_col], errors="coerce").fillna(0).sum()
-                        st.success(f"Extracted {len(x_df)} records • Net Payable: ₹{net_sum:,.0f}")
-
-                        full_w_all = load_fn("worker_master")
-                        resolved_f17_wids = {}
-                        ambiguous_f17_rows = []
-
-                        for idx17, xr in x_df.iterrows():
-                            w_name_raw = normalize_name_key(xr.get("Worker_Name") or xr.get("Name_of_Workman") or xr.get("Name") or "")
-                            if not w_name_raw:
-                                continue
-                            appr_d = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
-                            wm_hits = full_w_all[full_w_all["Full_Name"].apply(normalize_name_key) == w_name_raw] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
-                            same_in_17 = len(x_df[x_df[name_col_guess].apply(normalize_name_key) == w_name_raw]) if name_col_guess else 1
-
-                            if len(wm_hits) == 1 and same_in_17 == 1:
-                                resolved_f17_wids[idx17] = str(wm_hits.iloc[0]["Worker_ID"])
-                            elif len(wm_hits) > 1 or same_in_17 > 1:
-                                f16_same = f16_month_df[
-                                    (f16_month_df["Worker_Name"].apply(normalize_name_key) == w_name_raw) &
-                                    (pd.to_numeric(f16_month_df["Punch_Days_Count"], errors="coerce") == appr_d) &
-                                    (f16_month_df["Worker_ID"].astype(str).str.strip() != "")
-                                ]
-                                default_guess_wid = str(f16_same.iloc[0]["Worker_ID"]) if len(f16_same) == 1 else ""
-                                ambiguous_f17_rows.append((idx17, xr, wm_hits if not wm_hits.empty else full_w_all, default_guess_wid))
-                            else:
-                                resolved_f17_wids[idx17] = ""
-
-                        if ambiguous_f17_rows:
-                            st.warning(f"⚠️ **Duplicate Name Resolver ({len(ambiguous_f17_rows)} Same-Name Entries):** Confirm exact Worker ID for each entry below:")
-                            for idx17, xr, cand_df, def_wid in ambiguous_f17_rows:
-                                opt_map = {"-- Unmapped --": ""}
-                                def_idx = 0
-                                for _, cw in cand_df.iterrows():
-                                    f_lbl = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
-                                    ac_lbl = f" | A/C: ...{str(cw.get('Bank_Account_No', ''))[-4:]}" if str(cw.get("Bank_Account_No", "")).strip() else ""
-                                    lbl_str = f"{cw['Worker_ID']} — {cw['Full_Name']}{f_lbl}{ac_lbl}"
-                                    opt_map[lbl_str] = str(cw["Worker_ID"])
-                                    if def_wid and str(cw["Worker_ID"]) == def_wid:
-                                        def_idx = len(opt_map) - 1
-
-                                reg_sl = clean_excel_cell(xr.get("Register_Sl_No", ""))
-                                d_val = float(pd.to_numeric(xr.get("Approved_Days", 0), errors="coerce") or 0)
-                                n_val = float(pd.to_numeric(xr.get(net_col, 0), errors="coerce") or 0)
-                                chosen_17 = st.selectbox(
-                                    f"Form XVII Row: **{xr.get(name_col_guess)}** | Reg. Sl. No: **`{reg_sl or 'N/A'}`** | Days: **{d_val:.0f}** | Net Pay: **₹{n_val:,.0f}**",
-                                    list(opt_map.keys()),
-                                    index=def_idx,
-                                    key=f"f17_dup_res_{idx17}"
-                                )
-                                resolved_f17_wids[idx17] = opt_map[chosen_17]
-
-                        st.dataframe(x_df.head(8), use_container_width=True, hide_index=True)
-
-                        import_mode = st.radio("Import Mode", ["Replace Month Data", "Append / Merge with Existing Month"], horizontal=True)
-                        if st.button("Commit Form XVII Compliance Data", type="primary", use_container_width=True):
-                            new_records = []
-                            for idx17, xr in x_df.iterrows():
-                                w_name_raw = normalize_name_key(xr.get("Worker_Name") or xr.get("Name_of_Workman") or xr.get("Name") or "")
-                                if not w_name_raw or "TOTAL" in w_name_raw:
-                                    continue
-                                appr_days = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
-                                net_paid = float(pd.to_numeric(xr.get("Net_Amount_Paid") or xr.get("Net_Amount") or 0.0, errors="coerce") or 0.0)
-                                if net_paid <= 0:
-                                    continue
-                                matched_wid = resolved_f17_wids.get(idx17, "")
-                                reg_sl_v = clean_excel_cell(xr.get("Register_Sl_No", ""))
-                                new_records.append({
-                                    "Wages_Period": target_ym, "Worker_ID": matched_wid,
-                                    "Worker_Name": w_name_raw, "Register_Sl_No": reg_sl_v,
-                                    "Approved_Days": appr_days, "Net_Amount_Paid": net_paid,
-                                    "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                                })
-
-                            new_df = pd.DataFrame(new_records)
-                            if import_mode.startswith("Replace"):
-                                if not tata_df.empty and "Wages_Period" in tata_df.columns:
-                                    tata_df = tata_df[~tata_df["Wages_Period"].apply(period_matches)]
-                                final_tata = pd.concat([tata_df, new_df], ignore_index=True)
-                            else:
-                                existing_m = tata_df[tata_df["Wages_Period"].apply(period_matches)].copy() if not tata_df.empty and "Wages_Period" in tata_df.columns else pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
-                                other_m = tata_df[~tata_df["Wages_Period"].apply(period_matches)].copy() if not tata_df.empty and "Wages_Period" in tata_df.columns else tata_df.copy()
-                                combined_m = pd.concat([existing_m, new_df], ignore_index=True)
-                                combined_m["Approved_Days"] = pd.to_numeric(combined_m["Approved_Days"], errors="coerce").fillna(0.0)
-                                combined_m["Net_Amount_Paid"] = pd.to_numeric(combined_m["Net_Amount_Paid"], errors="coerce").fillna(0.0)
-                                combined_m["_grp_key"] = combined_m.apply(lambda r: str(r["Worker_ID"]).strip() if str(r["Worker_ID"]).strip() else str(r["Worker_Name"]).strip(), axis=1)
-                                merged_month_df = combined_m.groupby("_grp_key", as_index=False).agg({
-                                    "Wages_Period": "first", "Worker_ID": "first", "Worker_Name": "first",
-                                    "Register_Sl_No": "first", "Approved_Days": "sum", "Net_Amount_Paid": "sum", "Uploaded_At": "last"
-                                })
-                                final_tata = pd.concat([other_m, merged_month_df[TATA_COMPLIANCE_COLS]], ignore_index=True)
-
-                            if save_fn("tata_form_xvii", final_tata[TATA_COMPLIANCE_COLS]):
-                                st.success(f"Committed {len(new_records)} records!")
-                                st.rerun()
 
         payroll_results = compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg, fuel_map)
         recon_rows = []
@@ -4015,133 +3643,558 @@ def render_attendance_module(
                         "IFSC": clean_excel_cell(p["Bank_IFSC_Code"]) or "Missing"
                     })
 
-        if recon_rows:
-            st.dataframe(pd.DataFrame(recon_rows), use_container_width=True, hide_index=True)
+        # CLEAN 4-TAB ORGANIZED WORKSPACE
+        tab_sync, tab_recon, tab_payouts, tab_fuel = st.tabs([
+            f"📥 1. Form XVI & XVII Sync ({'✅ Synced' if is_f16_uploaded_for_month else '⚠️ Pending'})",
+            f"📊 2. Payroll & Reconciliation ({len(recon_rows)})",
+            "🧾 3. Salary Slips & Bank Letters",
+            f"⛽ 4. Fuel Allowance ({len(fuel_map)})"
+        ])
 
-        with st.container(border=True):
-            st.markdown(f"###### 🧾 Worker Salary Slips (3 Slips per A4 Page • PF {epf_cap_disp} Cap @ {epf_pct_disp} & ESIC {esic_cap_disp} Cap @ {esic_pct_disp} on Punch Only)")
-            if salary_slip_records and FPDF_AVAILABLE:
-                slip_options = {f"{r['Worker_ID']} — {r['Worker_Name']} (Net: ₹{r['Net_Payable']:,.0f})": r["Worker_ID"] for r in salary_slip_records}
-                sc_1, sc_2 = st.columns([2.1, 1.1])
-                with sc_1:
-                    sel_slip_labels = st.multiselect("Select Employees for Slips", options=list(slip_options.keys()), placeholder="Leave empty for all...", label_visibility="collapsed")
-                with sc_2:
-                    chosen_slip_wids = [slip_options[l] for l in sel_slip_labels] if sel_slip_labels else list(slip_options.values())
-                    filtered_slips = [r for r in salary_slip_records if r["Worker_ID"] in chosen_slip_wids]
-                    st.download_button(
-                        label=f"📥 Download Salary Slips PDF ({len(filtered_slips)} Slips)",
-                        data=generate_compact_salary_slips_pdf(filtered_slips, wage_period_str, logo_fn, stat_cfg),
-                        file_name=f"M_s_INDU_SAO_Salary_Slips_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
-                    )
-
-        st.markdown("###### 🏦 Bank Covering Letters — Set 1: Tata Steel Form XVII Compliance (Punch Payouts Only)")
-
-        if f17_missing_bank_list:
-            tot_missing_17 = sum([x["Form_XVII_Net"] for x in f17_missing_bank_list])
-            st.error(
-                f"🚨 **MANDATORY COMPLIANCE ALERT:** **{len(f17_missing_bank_list)} Form XVII workers** (Total: **₹{tot_missing_17:,.0f}**) have missing or invalid Bank Account / IFSC details and are currently **excluded from the Bank Covering Letters**!"
-            )
+        # ---------------- TAB 1: FORM XVI & FORM XVII SYNC ----------------
+        with tab_sync:
             with st.container(border=True):
-                st.markdown("###### ⚡ Quick-Fix Missing Form XVII Bank Details (Update Directly Here)")
-                st.caption("Fill in Bank Account No, 11-character IFSC Code, and Branch below and click Save — these workers will immediately appear in the BOI/NEFT Bank Letters.")
-                miss_df = pd.DataFrame(f17_missing_bank_list)
-                edited_miss_df = st.data_editor(
-                    miss_df,
-                    use_container_width=True,
-                    hide_index=True,
-                    disabled=["Worker_ID", "Full_Name", "Father_Husband_Name", "Form_XVII_Net", "Issue"],
-                    key=f"quick_bank_fix_{target_ym}"
-                )
-                if st.button("💾 Save Bank Details & Refresh Bank Letters", type="primary", key=f"btn_save_bank_fix_{target_ym}"):
-                    fix_errors = []
-                    updates_to_apply = {}
-                    latest_wm = load_fn("worker_master")
-                    for _, mr in edited_miss_df.iterrows():
-                        wid_m = str(mr["Worker_ID"]).strip()
-                        acc_m = clean_excel_cell(mr["Bank_Account_No"])
-                        ifsc_m = clean_excel_cell(mr["Bank_IFSC_Code"]).upper()
-                        br_m = clean_excel_cell(mr["Bank_Branch_Details"]).upper()
-                        if acc_m or ifsc_m:
-                            c_res, c_errs = validate_and_clean_employee_fields("", "", acc_m, ifsc_m)
-                            u_errs = check_employee_uniqueness(c_res, latest_wm, exclude_wid=wid_m)
-                            all_f_errs = c_errs + u_errs
-                            if all_f_errs:
-                                fix_errors.append(f"{mr['Full_Name']} ({wid_m}): " + "; ".join(all_f_errs))
+                st.markdown(f"###### Step 1: Import Tata Steel FORM XVI (Biometric Muster Roll — {wage_period_str})")
+                st.caption("Reads exact date columns (28/30/31 days), counts only P/FLP/NH/HD (ignores O/Ab/blank), upgrades Non-Punch → Punch, and auto-downgrades unverified Punch → Non-Punch.")
+                xvi_file = st.file_uploader("Upload Tata Steel Form XVI (PDF / CSV / XLSX)", type=["pdf", "csv", "xlsx"], key="f16_uploader")
+                if xvi_file:
+                    parsed_16 = parse_tata_form_xvi_file(xvi_file, target_ym)
+                    if parsed_16.empty:
+                        st.error("Unable to parse active worker punch records from this Form XVI file.")
+                    else:
+                        full_w_all = load_fn("worker_master")
+                        st.success(f"Extracted {len(parsed_16)} active workers • Total Certified Days: {parsed_16['Punch_Days_Count'].sum():.0f}")
+
+                        resolved_f16_wids = {}
+                        ambiguous_f16_rows = []
+
+                        for idx16, r16 in parsed_16.iterrows():
+                            wn_up = normalize_name_key(r16["Worker_Name"])
+                            fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
+
+                            wm_hits = full_w_all[full_w_all["Full_Name"].apply(normalize_name_key) == wn_up] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
+                            if wm_hits.empty and not full_w_all.empty and "Full_Name" in full_w_all.columns:
+                                wm_hits = full_w_all[full_w_all["Full_Name"].apply(_normalize_fuzzy_person_name) == _normalize_fuzzy_person_name(wn_up)]
+
+                            same_in_pdf = len(parsed_16[parsed_16["Worker_Name"].apply(normalize_name_key) == wn_up])
+
+                            if len(wm_hits) == 1 and same_in_pdf == 1:
+                                resolved_f16_wids[idx16] = str(wm_hits.iloc[0]["Worker_ID"])
+                            elif len(wm_hits) > 1 and fn_up:
+                                f_hits = wm_hits[wm_hits["Father_Husband_Name"].apply(normalize_name_key) == fn_up]
+                                if len(f_hits) == 1:
+                                    resolved_f16_wids[idx16] = str(f_hits.iloc[0]["Worker_ID"])
+                                else:
+                                    ambiguous_f16_rows.append((idx16, r16, wm_hits))
+                            elif len(wm_hits) > 1 or same_in_pdf > 1:
+                                ambiguous_f16_rows.append((idx16, r16, wm_hits if not wm_hits.empty else full_w_all))
                             else:
-                                updates_to_apply[wid_m] = (c_res["Bank_Account_No"], c_res["Bank_IFSC_Code"], br_m)
+                                resolved_f16_wids[idx16] = ""
 
-                    if fix_errors:
-                        for fe in fix_errors:
-                            st.warning(f"❌ {fe}")
-                    elif updates_to_apply:
-                        for wid_u, (u_acc, u_ifsc, u_br) in updates_to_apply.items():
-                            mask_u = latest_wm["Worker_ID"].astype(str) == wid_u
-                            latest_wm = safe_update_df_rows(
-                                latest_wm,
-                                mask_u,
-                                {
-                                    "Bank_Account_No": u_acc,
-                                    "Bank_IFSC_Code": u_ifsc,
-                                    "Bank_Branch_Details": u_br
-                                }
-                            )
-                        if save_fn("worker_master", latest_wm[WORKER_MASTER_COLS]):
-                            st.success(f"Updated bank details for {len(updates_to_apply)} workers!")
+                        if ambiguous_f16_rows:
+                            st.warning(f"⚠️ **Duplicate Name Resolver ({len(ambiguous_f16_rows)} Ambiguous Records):** Confirm exact Worker ID below:")
+                            for idx16, r16, cand_df in ambiguous_f16_rows:
+                                opt_map = {"-- Skip / Unmapped --": ""}
+                                for _, cw in cand_df.iterrows():
+                                    f_lbl = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
+                                    opt_map[f"{cw['Worker_ID']} — {cw['Full_Name']}{f_lbl} ({cw['Designation']})"] = str(cw["Worker_ID"])
+                                chosen_opt = st.selectbox(
+                                    f"PDF Row: **{r16['Worker_Name']}** | Father/Husband: **{r16.get('Father_Husband_Name') or 'N/A'}** | Days: **{r16['Punch_Days_Count']:.0f}**",
+                                    list(opt_map.keys()),
+                                    key=f"f16_dup_res_{idx16}"
+                                )
+                                resolved_f16_wids[idx16] = opt_map[chosen_opt]
+
+                        st.dataframe(parsed_16[["Worker_Name", "Father_Husband_Name", "Punch_Days_Count"]].head(10), use_container_width=True, hide_index=True)
+
+                        if st.button("🔄 Sync Form XVI & Auto-Correct Muster Roll", type="primary", use_container_width=True):
+                            full_m_all = load_fn("muster_roll")
+                            if not full_m_all.empty and "Duty_Location" in full_m_all.columns:
+                                full_m_all["Duty_Location"] = full_m_all["Duty_Location"].apply(normalize_duty_type)
+
+                            f16_rows_to_save = []
+                            upgraded_to_punch_cnt = 0
+                            downgraded_to_nonpunch_cnt = 0
+                            synced_worker_dates = {}
+
+                            for idx16, r16 in parsed_16.iterrows():
+                                wn_up = normalize_name_key(r16["Worker_Name"])
+                                fn_up = normalize_name_key(r16.get("Father_Husband_Name", ""))
+                                p_dates = [d.strip() for d in str(r16["Punch_Dates_List"]).split(",") if d.strip()]
+                                matched_wid = resolved_f16_wids.get(idx16, "")
+
+                                f16_rows_to_save.append({
+                                    "Wages_Period": target_ym,
+                                    "Worker_ID": matched_wid,
+                                    "Worker_Name": wn_up,
+                                    "Father_Husband_Name": fn_up,
+                                    "Punch_Days_Count": float(r16["Punch_Days_Count"]),
+                                    "Punch_Dates_List": ",".join(p_dates),
+                                    "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                })
+
+                                if matched_wid:
+                                    synced_worker_dates.setdefault(matched_wid, set()).update(p_dates)
+
+                            if not full_m_all.empty and "Worker_ID" in full_m_all.columns and "Date" in full_m_all.columns:
+                                for m_wid, valid_p_dates in synced_worker_dates.items():
+                                    if valid_p_dates:
+                                        mask_up = (
+                                            (full_m_all["Worker_ID"].astype(str) == m_wid) &
+                                            (full_m_all["Date"].astype(str).isin(valid_p_dates)) &
+                                            (full_m_all["Duty_Location"] == "Non-Punch")
+                                        )
+                                        up_n = int(mask_up.sum())
+                                        if up_n > 0:
+                                            full_m_all = safe_update_df_rows(
+                                                full_m_all,
+                                                mask_up,
+                                                {"Duty_Location": "Punch", "Remarks": "Auto-Synced to Punch via Form XVI"}
+                                            )
+                                            upgraded_to_punch_cnt += up_n
+
+                                for _, wr in w_master.iterrows():
+                                    chk_wid = str(wr["Worker_ID"]).strip()
+                                    valid_dates_for_w = synced_worker_dates.get(chk_wid, set())
+                                    mask_down = (
+                                        (full_m_all["Worker_ID"].astype(str).str.strip() == chk_wid) &
+                                        (full_m_all["Date"].astype(str).str.startswith(target_ym)) &
+                                        (full_m_all["Duty_Location"] == "Punch") &
+                                        (~full_m_all["Date"].astype(str).isin(valid_dates_for_w))
+                                    )
+                                    down_n = int(mask_down.sum())
+                                    if down_n > 0:
+                                        full_m_all = safe_update_df_rows(
+                                            full_m_all,
+                                            mask_down,
+                                            {"Duty_Location": "Non-Punch", "Remarks": "Auto-Converted to Non-Punch (Absent in Form XVI)"}
+                                        )
+                                        downgraded_to_nonpunch_cnt += down_n
+
+                            if upgraded_to_punch_cnt > 0 or downgraded_to_nonpunch_cnt > 0:
+                                save_fn("muster_roll", full_m_all[MUSTER_ROLL_COLS])
+
+                            other_f16 = f16_df[~f16_df["Wages_Period"].apply(period_matches)].copy() if (not f16_df.empty and "Wages_Period" in f16_df.columns) else pd.DataFrame(columns=TATA_FORM_XVI_COLS)
+                            final_f16 = pd.concat([other_f16, pd.DataFrame(f16_rows_to_save)], ignore_index=True)
+
+                            if save_fn("tata_form_xvi", final_f16[TATA_FORM_XVI_COLS]):
+                                st.success(
+                                    f"Synced {wage_period_str}! Upgraded {upgraded_to_punch_cnt} 'Non-Punch' → 'Punch' | "
+                                    f"Converted {downgraded_to_nonpunch_cnt} unverified 'Punch' → 'Non-Punch'."
+                                )
+                                st.rerun()
+
+            if is_f16_uploaded_for_month:
+                with st.expander("🔍 View Form XVI Biometric Audit Report", expanded=False):
+                    audit_rows = []
+                    m_ym = muster_df[muster_df["Date"].astype(str).str.startswith(target_ym)].copy() if (not muster_df.empty and "Date" in muster_df.columns) else pd.DataFrame()
+                    if not m_ym.empty:
+                        m_ym["Duty_Location"] = m_ym["Duty_Location"].apply(normalize_duty_type)
+
+                    for _, wr in w_master.iterrows():
+                        wid = str(wr["Worker_ID"])
+                        wn = normalize_name_key(wr["Full_Name"])
+                        f16_hit = f16_month_df[f16_month_df["Worker_ID"].astype(str).str.strip() == wid]
+                        if f16_hit.empty:
+                            same_cnt = len(w_master[w_master["Full_Name"].apply(normalize_name_key) == wn])
+                            if same_cnt <= 1:
+                                f16_hit = f16_month_df[f16_month_df["Worker_Name"].apply(normalize_name_key) == wn]
+
+                        f16_dates = set()
+                        f16_tot_days = 0.0
+                        if not f16_hit.empty:
+                            f16_tot_days = float(pd.to_numeric(f16_hit["Punch_Days_Count"], errors="coerce").fillna(0.0).sum())
+                            for dl in f16_hit["Punch_Dates_List"].astype(str):
+                                for d_item in dl.split(","):
+                                    if d_item.strip():
+                                        f16_dates.add(d_item.strip())
+
+                        sup_punch_dates = set()
+                        sup_punch_days = 0.0
+                        if not m_ym.empty:
+                            wm_p = m_ym[(m_ym["Worker_ID"].astype(str) == wid) & (m_ym["Duty_Location"] == "Punch") & (m_ym["Attendance"].isin(["P", "HD"]))]
+                            sup_punch_dates = set(wm_p["Date"].astype(str).tolist())
+                            sup_punch_days = len(wm_p[wm_p["Attendance"] == "P"]) + (len(wm_p[wm_p["Attendance"] == "HD"]) * 0.5)
+
+                        if f16_tot_days == 0 and sup_punch_days == 0:
+                            continue
+
+                        ghost_dates = sorted(list(sup_punch_dates - f16_dates)) if f16_dates else []
+                        missing_field_dates = sorted(list(f16_dates - sup_punch_dates)) if f16_dates else []
+
+                        if f16_tot_days == sup_punch_days and not ghost_dates:
+                            aud_status = "🟢 Verified Match"
+                        elif sup_punch_days > f16_tot_days:
+                            aud_status = f"🔴 Ghost Punch (+{sup_punch_days - f16_tot_days:.1f} d)"
+                        else:
+                            aud_status = f"🟡 Missing in Field Log ({f16_tot_days - sup_punch_days:+.1f} d)"
+
+                        audit_rows.append({
+                            "Worker ID": wid,
+                            "Employee Name": wn,
+                            "Form XVI Punch": f16_tot_days,
+                            "Field Punch": sup_punch_days,
+                            "Audit Status": aud_status,
+                            "Unverified Dates": ", ".join([d[-2:] for d in ghost_dates]) if ghost_dates else "—",
+                            "Missing Field Dates": ", ".join([d[-2:] for d in missing_field_dates]) if missing_field_dates else "—"
+                        })
+
+                    if audit_rows:
+                        st.dataframe(pd.DataFrame(audit_rows), use_container_width=True, hide_index=True)
+
+            st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+
+            with st.container(border=True):
+                st.markdown(f"###### Step 2: Import Tata Steel FORM XVII (Register of Wages — {wage_period_str})")
+                if not is_f16_uploaded_for_month:
+                    st.info("Upload and sync Form XVI in Step 1 above first.")
+                else:
+                    xvii_file = st.file_uploader("Upload Form XVII (PDF / CSV / XLSX)", type=["pdf", "csv", "xlsx"], key="f17_uploader")
+                    if xvii_file:
+                        x_df = pd.DataFrame()
+                        if xvii_file.name.lower().endswith(".pdf"):
+                            if PYPDF_AVAILABLE:
+                                x_df = parse_tata_form_xvii_pdf(xvii_file)
+                        elif xvii_file.name.lower().endswith(".csv"):
+                            x_df = pd.read_csv(xvii_file, dtype=str)
+                            x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
+                        else:
+                            xl = pd.ExcelFile(xvii_file)
+                            target_sheet = xl.sheet_names[0]
+                            for s_name in xl.sheet_names:
+                                temp_df = xl.parse(s_name, nrows=2)
+                                clean_cols = [str(c).strip().replace(" ", "_") for c in temp_df.columns]
+                                if "Net_Amount_Paid" in clean_cols or "Net_Amount" in clean_cols:
+                                    target_sheet = s_name
+                                    break
+                            x_df = xl.parse(target_sheet, dtype=str)
+                            x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
+
+                        if not x_df.empty and ("Net_Amount_Paid" in x_df.columns or "Net_Amount" in x_df.columns):
+                            net_col = "Net_Amount_Paid" if "Net_Amount_Paid" in x_df.columns else "Net_Amount"
+                            name_col_guess = "Worker_Name" if "Worker_Name" in x_df.columns else ("Name_of_Workman" if "Name_of_Workman" in x_df.columns else ("Name" if "Name" in x_df.columns else None))
+                            if name_col_guess:
+                                x_df = x_df[~x_df[name_col_guess].astype(str).str.upper().str.contains("TOTAL", na=False)].reset_index(drop=True)
+
+                            net_sum = pd.to_numeric(x_df[net_col], errors="coerce").fillna(0).sum()
+                            st.success(f"Extracted {len(x_df)} records • Net Payable: ₹{net_sum:,.0f}")
+
+                            full_w_all = load_fn("worker_master")
+                            resolved_f17_wids = {}
+                            ambiguous_f17_rows = []
+
+                            for idx17, xr in x_df.iterrows():
+                                w_name_raw = normalize_name_key(xr.get("Worker_Name") or xr.get("Name_of_Workman") or xr.get("Name") or "")
+                                if not w_name_raw:
+                                    continue
+                                appr_d = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
+                                wm_hits = full_w_all[full_w_all["Full_Name"].apply(normalize_name_key) == w_name_raw] if (not full_w_all.empty and "Full_Name" in full_w_all.columns) else pd.DataFrame()
+                                if wm_hits.empty and not full_w_all.empty and "Full_Name" in full_w_all.columns:
+                                    wm_hits = full_w_all[full_w_all["Full_Name"].apply(_normalize_fuzzy_person_name) == _normalize_fuzzy_person_name(w_name_raw)]
+
+                                same_in_17 = len(x_df[x_df[name_col_guess].apply(normalize_name_key) == w_name_raw]) if name_col_guess else 1
+
+                                if len(wm_hits) == 1 and same_in_17 == 1:
+                                    resolved_f17_wids[idx17] = str(wm_hits.iloc[0]["Worker_ID"])
+                                elif len(wm_hits) > 1 or same_in_17 > 1:
+                                    f16_same = f16_month_df[
+                                        (f16_month_df["Worker_Name"].apply(normalize_name_key) == w_name_raw) &
+                                        (pd.to_numeric(f16_month_df["Punch_Days_Count"], errors="coerce") == appr_d) &
+                                        (f16_month_df["Worker_ID"].astype(str).str.strip() != "")
+                                    ]
+                                    default_guess_wid = str(f16_same.iloc[0]["Worker_ID"]) if len(f16_same) == 1 else ""
+                                    ambiguous_f17_rows.append((idx17, xr, wm_hits if not wm_hits.empty else full_w_all, default_guess_wid))
+                                else:
+                                    resolved_f17_wids[idx17] = ""
+
+                            if ambiguous_f17_rows:
+                                st.warning(f"⚠️ **Duplicate Name Resolver ({len(ambiguous_f17_rows)} Same-Name Entries):** Confirm exact Worker ID below:")
+                                for idx17, xr, cand_df, def_wid in ambiguous_f17_rows:
+                                    opt_map = {"-- Unmapped --": ""}
+                                    def_idx = 0
+                                    for _, cw in cand_df.iterrows():
+                                        f_lbl = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
+                                        ac_lbl = f" | A/C: ...{str(cw.get('Bank_Account_No', ''))[-4:]}" if str(cw.get("Bank_Account_No", "")).strip() else ""
+                                        lbl_str = f"{cw['Worker_ID']} — {cw['Full_Name']}{f_lbl}{ac_lbl}"
+                                        opt_map[lbl_str] = str(cw["Worker_ID"])
+                                        if def_wid and str(cw["Worker_ID"]) == def_wid:
+                                            def_idx = len(opt_map) - 1
+
+                                    reg_sl = clean_excel_cell(xr.get("Register_Sl_No", ""))
+                                    d_val = float(pd.to_numeric(xr.get("Approved_Days", 0), errors="coerce") or 0)
+                                    n_val = float(pd.to_numeric(xr.get(net_col, 0), errors="coerce") or 0)
+                                    chosen_17 = st.selectbox(
+                                        f"Form XVII Row: **{xr.get(name_col_guess)}** | Reg. Sl. No: **`{reg_sl or 'N/A'}`** | Days: **{d_val:.0f}** | Net Pay: **₹{n_val:,.0f}**",
+                                        list(opt_map.keys()),
+                                        index=def_idx,
+                                        key=f"f17_dup_res_{idx17}"
+                                    )
+                                    resolved_f17_wids[idx17] = opt_map[chosen_17]
+
+                            st.dataframe(x_df.head(8), use_container_width=True, hide_index=True)
+
+                            import_mode = st.radio("Import Mode", ["Replace Month Data", "Append / Merge with Existing Month"], horizontal=True)
+                            if st.button("Commit Form XVII Compliance Data", type="primary", use_container_width=True):
+                                new_records = []
+                                for idx17, xr in x_df.iterrows():
+                                    w_name_raw = normalize_name_key(xr.get("Worker_Name") or xr.get("Name_of_Workman") or xr.get("Name") or "")
+                                    if not w_name_raw or "TOTAL" in w_name_raw:
+                                        continue
+                                    appr_days = float(pd.to_numeric(xr.get("Approved_Days") or xr.get("No_of_days_worked") or 0.0, errors="coerce") or 0.0)
+                                    net_paid = float(pd.to_numeric(xr.get("Net_Amount_Paid") or xr.get("Net_Amount") or 0.0, errors="coerce") or 0.0)
+                                    if net_paid <= 0:
+                                        continue
+                                    matched_wid = resolved_f17_wids.get(idx17, "")
+                                    reg_sl_v = clean_excel_cell(xr.get("Register_Sl_No", ""))
+                                    new_records.append({
+                                        "Wages_Period": target_ym, "Worker_ID": matched_wid,
+                                        "Worker_Name": w_name_raw, "Register_Sl_No": reg_sl_v,
+                                        "Approved_Days": appr_days, "Net_Amount_Paid": net_paid,
+                                        "Uploaded_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                    })
+
+                                new_df = pd.DataFrame(new_records)
+                                if import_mode.startswith("Replace"):
+                                    if not tata_df.empty and "Wages_Period" in tata_df.columns:
+                                        tata_df = tata_df[~tata_df["Wages_Period"].apply(period_matches)]
+                                    final_tata = pd.concat([tata_df, new_df], ignore_index=True)
+                                else:
+                                    existing_m = tata_df[tata_df["Wages_Period"].apply(period_matches)].copy() if not tata_df.empty and "Wages_Period" in tata_df.columns else pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
+                                    other_m = tata_df[~tata_df["Wages_Period"].apply(period_matches)].copy() if not tata_df.empty and "Wages_Period" in tata_df.columns else tata_df.copy()
+                                    combined_m = pd.concat([existing_m, new_df], ignore_index=True)
+                                    combined_m["Approved_Days"] = pd.to_numeric(combined_m["Approved_Days"], errors="coerce").fillna(0.0)
+                                    combined_m["Net_Amount_Paid"] = pd.to_numeric(combined_m["Net_Amount_Paid"], errors="coerce").fillna(0.0)
+                                    combined_m["_grp_key"] = combined_m.apply(lambda r: str(r["Worker_ID"]).strip() if str(r["Worker_ID"]).strip() else str(r["Worker_Name"]).strip(), axis=1)
+                                    merged_month_df = combined_m.groupby("_grp_key", as_index=False).agg({
+                                        "Wages_Period": "first", "Worker_ID": "first", "Worker_Name": "first",
+                                        "Register_Sl_No": "first", "Approved_Days": "sum", "Net_Amount_Paid": "sum", "Uploaded_At": "last"
+                                    })
+                                    final_tata = pd.concat([other_m, merged_month_df[TATA_COMPLIANCE_COLS]], ignore_index=True)
+
+                                if save_fn("tata_form_xvii", final_tata[TATA_COMPLIANCE_COLS]):
+                                    st.success(f"Committed {len(new_records)} records!")
+                                    st.rerun()
+
+        # ---------------- TAB 2: PAYROLL & RECONCILIATION ----------------
+        with tab_recon:
+            if recon_rows:
+                recon_df_view = pd.DataFrame(recon_rows)
+                k_r1, k_r2, k_r3, k_r4 = st.columns(4)
+                k_r1.metric("Form XVII Bank Total", f"₹{recon_df_view['Form XVII Bank (₹)'].sum():,.0f}")
+                k_r2.metric("Non-Punch / Top-Up Net", f"₹{recon_df_view['Balance Top-Up / Non-Punch Net (₹)'].sum():,.0f}")
+                k_r3.metric("Fuel Allowance Total", f"₹{recon_df_view['Fuel Allw (₹)'].sum():,.0f}")
+                k_r4.metric("Advance Adjusted", f"₹{recon_df_view['Adv. Ded. (₹)'].sum():,.0f}")
+
+                st.dataframe(recon_df_view, use_container_width=True, hide_index=True)
+                st.download_button(
+                    label=f"📥 Export {wage_period_str} Payroll Sheet (CSV)",
+                    data=recon_df_view.to_csv(index=False).encode("utf-8"),
+                    file_name=f"M_s_INDU_SAO_Payroll_{wage_period_str}.csv",
+                    mime="text/csv",
+                    type="secondary"
+                )
+            else:
+                st.info(f"No attendance or payroll data found for {wage_period_str}.")
+
+        # ---------------- TAB 3: SALARY SLIPS & BANK LETTERS ----------------
+        with tab_payouts:
+            with st.container(border=True):
+                st.markdown(f"###### 🧾 Worker Salary Slips (3 Slips per A4 Page • PF {epf_cap_disp} Cap @ {epf_pct_disp} & ESIC {esic_cap_disp} Cap @ {esic_pct_disp} on Punch Only)")
+                if salary_slip_records and FPDF_AVAILABLE:
+                    slip_options = {f"{r['Worker_ID']} — {r['Worker_Name']} (Net: ₹{r['Net_Payable']:,.0f})": r["Worker_ID"] for r in salary_slip_records}
+                    sc_1, sc_2 = st.columns([2.1, 1.1])
+                    with sc_1:
+                        sel_slip_labels = st.multiselect("Select Employees for Slips", options=list(slip_options.keys()), placeholder="Leave empty for all...", label_visibility="collapsed")
+                    with sc_2:
+                        chosen_slip_wids = [slip_options[l] for l in sel_slip_labels] if sel_slip_labels else list(slip_options.values())
+                        filtered_slips = [r for r in salary_slip_records if r["Worker_ID"] in chosen_slip_wids]
+                        st.download_button(
+                            label=f"📥 Download Salary Slips PDF ({len(filtered_slips)} Slips)",
+                            data=generate_compact_salary_slips_pdf(filtered_slips, wage_period_str, logo_fn, stat_cfg),
+                            file_name=f"M_s_INDU_SAO_Salary_Slips_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
+                        )
+
+            st.markdown("###### 🏦 Bank Covering Letters — Set 1: Tata Steel Form XVII Compliance (Punch Payouts)")
+
+            if f17_missing_bank_list:
+                tot_missing_17 = sum([x["Form_XVII_Net"] for x in f17_missing_bank_list])
+                st.error(
+                    f"🚨 **{len(f17_missing_bank_list)} Form XVII workers** (Total: **₹{tot_missing_17:,.0f}**) have missing/invalid Bank A/C or IFSC:"
+                )
+                with st.container(border=True):
+                    miss_df = pd.DataFrame(f17_missing_bank_list)
+                    edited_miss_df = st.data_editor(
+                        miss_df,
+                        use_container_width=True,
+                        hide_index=True,
+                        disabled=["Worker_ID", "Full_Name", "Father_Husband_Name", "Form_XVII_Net", "Issue"],
+                        key=f"quick_bank_fix_{target_ym}"
+                    )
+                    if st.button("💾 Save Bank Details & Refresh Bank Letters", type="primary", key=f"btn_save_bank_fix_{target_ym}"):
+                        fix_errors = []
+                        updates_to_apply = {}
+                        latest_wm = load_fn("worker_master")
+                        for _, mr in edited_miss_df.iterrows():
+                            wid_m = str(mr["Worker_ID"]).strip()
+                            acc_m = clean_excel_cell(mr["Bank_Account_No"])
+                            ifsc_m = clean_excel_cell(mr["Bank_IFSC_Code"]).upper()
+                            br_m = clean_excel_cell(mr["Bank_Branch_Details"]).upper()
+                            if acc_m or ifsc_m:
+                                c_res, c_errs = validate_and_clean_employee_fields("", "", acc_m, ifsc_m)
+                                u_errs = check_employee_uniqueness(c_res, latest_wm, exclude_wid=wid_m)
+                                all_f_errs = c_errs + u_errs
+                                if all_f_errs:
+                                    fix_errors.append(f"{mr['Full_Name']} ({wid_m}): " + "; ".join(all_f_errs))
+                                else:
+                                    updates_to_apply[wid_m] = (c_res["Bank_Account_No"], c_res["Bank_IFSC_Code"], br_m)
+
+                        if fix_errors:
+                            for fe in fix_errors:
+                                st.warning(f"❌ {fe}")
+                        elif updates_to_apply:
+                            for wid_u, (u_acc, u_ifsc, u_br) in updates_to_apply.items():
+                                mask_u = latest_wm["Worker_ID"].astype(str) == wid_u
+                                latest_wm = safe_update_df_rows(
+                                    latest_wm,
+                                    mask_u,
+                                    {
+                                        "Bank_Account_No": u_acc,
+                                        "Bank_IFSC_Code": u_ifsc,
+                                        "Bank_Branch_Details": u_br
+                                    }
+                                )
+                            if save_fn("worker_master", latest_wm[WORKER_MASTER_COLS]):
+                                st.success(f"Updated bank details for {len(updates_to_apply)} workers!")
+                                st.rerun()
+
+            p_c1, p_c2 = st.columns(2)
+            with p_c1:
+                chq_no_17 = st.text_input("Cheque Number (Form XVII Compliance)", value="238883", key="bank_chq_no_17").strip()
+            with p_c2:
+                chq_date_17 = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key="bank_chq_dt_17").strip()
+
+            tot_f17_boi = sum([r["AMOUNT"] for r in f17_boi_batch])
+            tot_f17_neft = sum([r["AMOUNT"] for r in f17_neft_batch])
+
+            dl_c1, dl_c2 = st.columns(2)
+            with dl_c1:
+                if f17_boi_batch and FPDF_AVAILABLE:
+                    st.download_button(
+                        label=f"📥 Download Form XVII BOI Letter ({len(f17_boi_batch)} Workers • ₹{tot_f17_boi:,.0f})",
+                        data=generate_bank_authority_letter_pdf("BOI", f17_boi_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: Transfer of Form XVII Wages ({wage_period_str}) to below A/C"),
+                        file_name=f"FormXVII_BOI_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
+                    )
+            with dl_c2:
+                if f17_neft_batch and FPDF_AVAILABLE:
+                    st.download_button(
+                        label=f"📥 Download Form XVII NEFT Letter ({len(f17_neft_batch)} Workers • ₹{tot_f17_neft:,.0f})",
+                        data=generate_bank_authority_letter_pdf("NEFT", f17_neft_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: NEFT Transfer of Form XVII Wages ({wage_period_str}) to below A/C"),
+                        file_name=f"FormXVII_NEFT_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
+                    )
+
+            if np_boi_batch or np_neft_batch or np_missing_bank_list:
+                st.markdown("---")
+                st.markdown("###### 🏦 Bank Covering Letters — Set 2: Internal Non-Punch, Fixed, Fuel & Top-Up Payouts")
+                if np_missing_bank_list:
+                    st.warning(f"⚠️ **{len(np_missing_bank_list)} Non-Punch / Top-Up workers** have no valid Bank A/C linked and will be paid via **Cash**:")
+                    st.dataframe(pd.DataFrame(np_missing_bank_list), use_container_width=True, hide_index=True)
+
+                np_c1, np_c2 = st.columns(2)
+                with np_c1:
+                    chq_no_np = st.text_input("Cheque Number (Internal Balance Payout)", value="238884", key="bank_chq_no_np").strip()
+                with np_c2:
+                    chq_date_np = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key="bank_chq_dt_np").strip()
+
+                tot_np_boi = sum([r["AMOUNT"] for r in np_boi_batch])
+                tot_np_neft = sum([r["AMOUNT"] for r in np_neft_batch])
+
+                ndl_c1, ndl_c2 = st.columns(2)
+                with ndl_c1:
+                    if np_boi_batch and FPDF_AVAILABLE:
+                        st.download_button(
+                            label=f"📥 Download Non-Punch / Top-Up BOI Letter ({len(np_boi_batch)} Workers • ₹{tot_np_boi:,.0f})",
+                            data=generate_bank_authority_letter_pdf("BOI", np_boi_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: Transfer of Balance / Non-Punch Wages ({wage_period_str}) to below A/C"),
+                            file_name=f"NonPunch_TopUp_BOI_Letter_{wage_period_str}.pdf", mime="application/pdf", type="secondary", use_container_width=True
+                        )
+                with ndl_c2:
+                    if np_neft_batch and FPDF_AVAILABLE:
+                        st.download_button(
+                            label=f"📥 Download Non-Punch / Top-Up NEFT Letter ({len(np_neft_batch)} Workers • ₹{tot_np_neft:,.0f})",
+                            data=generate_bank_authority_letter_pdf("NEFT", np_neft_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: NEFT Transfer of Balance / Non-Punch Wages ({wage_period_str}) to below A/C"),
+                            file_name=f"NonPunch_TopUp_NEFT_Letter_{wage_period_str}.pdf", mime="application/pdf", type="secondary", use_container_width=True
+                        )
+
+        # ---------------- TAB 4: MONTHLY FIXED FUEL ALLOWANCE (PRO-RATA) ----------------
+        with tab_fuel:
+            st.markdown("###### ⛽ Monthly Fixed Fuel Allowance Setup (Option 1: Pro-Rata by Month Working Days)")
+            st.caption("Select employees who receive a fixed monthly fuel allowance (e.g., ₹1,500 or ₹2,000). Payable fuel allowance scales pro-rata with working days present in the month and adds automatically to Salary Slips and Set 2 Bank Letters.")
+
+            active_w_fuel = w_master[w_master["Status"].astype(str).str.upper() == "ACTIVE"].copy() if not w_master.empty else pd.DataFrame()
+            if not active_w_fuel.empty:
+                fuel_opt_map = {
+                    f"{r['Worker_ID']} — {r['Full_Name']} ({r['Division']})": r
+                    for _, r in active_w_fuel.iterrows()
+                }
+                default_fuel_labels = [
+                    lbl for lbl, r in fuel_opt_map.items() if str(r["Worker_ID"]).strip() in fuel_map
+                ]
+                sel_fuel_labels = st.multiselect(
+                    "Select Employees for Monthly Fuel Allowance",
+                    options=list(fuel_opt_map.keys()),
+                    default=default_fuel_labels,
+                    key="fuel_allw_multiselect"
+                )
+
+                if sel_fuel_labels:
+                    fuel_edit_rows = []
+                    for lbl in sel_fuel_labels:
+                        r = fuel_opt_map[lbl]
+                        wid_f = str(r["Worker_ID"]).strip()
+                        fuel_edit_rows.append({
+                            "Worker_ID": wid_f,
+                            "Worker_Name": str(r["Full_Name"]),
+                            "Division": str(r["Division"]),
+                            "Monthly_Fuel_Allowance": float(fuel_map.get(wid_f, 1500.0))
+                        })
+                    edited_fuel_df = st.data_editor(
+                        pd.DataFrame(fuel_edit_rows),
+                        use_container_width=True,
+                        hide_index=True,
+                        disabled=["Worker_ID", "Worker_Name", "Division"] if is_admin else True,
+                        column_config={
+                            "Monthly_Fuel_Allowance": st.column_config.NumberColumn("Monthly Fuel Cap (₹)", min_value=0.0, step=100.0)
+                        },
+                        key="fuel_allw_table_editor"
+                    )
+                else:
+                    edited_fuel_df = pd.DataFrame(columns=["Worker_ID", "Worker_Name", "Division", "Monthly_Fuel_Allowance"])
+
+                if is_admin:
+                    if st.button("💾 Save Fuel Allowance List", type="primary", key="btn_save_fuel_allw_list"):
+                        existing_fuel_df = load_fn("worker_fuel_allowances")
+                        scoped_wids_set = set(active_w_fuel["Worker_ID"].astype(str).str.strip().tolist())
+                        if not existing_fuel_df.empty and "Worker_ID" in existing_fuel_df.columns:
+                            kept_other_divs = existing_fuel_df[~existing_fuel_df["Worker_ID"].astype(str).str.strip().isin(scoped_wids_set)].copy()
+                        else:
+                            kept_other_divs = pd.DataFrame(columns=FUEL_ALLOWANCE_COLS)
+
+                        now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                        new_fuel_records = []
+                        for _, fr in edited_fuel_df.iterrows():
+                            amt_f = float(pd.to_numeric(fr.get("Monthly_Fuel_Allowance", 0.0), errors="coerce") or 0.0)
+                            if amt_f > 0:
+                                new_fuel_records.append({
+                                    "Worker_ID": str(fr["Worker_ID"]).strip(),
+                                    "Worker_Name": str(fr["Worker_Name"]).strip(),
+                                    "Division": str(fr["Division"]).strip(),
+                                    "Monthly_Fuel_Allowance": amt_f,
+                                    "Updated_By": current_user,
+                                    "Updated_At": now_ts
+                                })
+
+                        final_fuel_save = pd.concat([kept_other_divs, pd.DataFrame(new_fuel_records)], ignore_index=True)
+                        if final_fuel_save.empty:
+                            final_fuel_save = pd.DataFrame(columns=FUEL_ALLOWANCE_COLS)
+                        if save_fn("worker_fuel_allowances", final_fuel_save[FUEL_ALLOWANCE_COLS]):
+                            st.success(f"Saved Fuel Allowance for {len(new_fuel_records)} employee(s)!")
                             st.rerun()
-
-        p_c1, p_c2 = st.columns(2)
-        with p_c1:
-            chq_no_17 = st.text_input("Cheque Number (Form XVII Compliance)", value="238883", key="bank_chq_no_17").strip()
-        with p_c2:
-            chq_date_17 = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key="bank_chq_dt_17").strip()
-
-        tot_f17_boi = sum([r["AMOUNT"] for r in f17_boi_batch])
-        tot_f17_neft = sum([r["AMOUNT"] for r in f17_neft_batch])
-
-        dl_c1, dl_c2 = st.columns(2)
-        with dl_c1:
-            if f17_boi_batch and FPDF_AVAILABLE:
-                st.download_button(
-                    label=f"📥 Download Form XVII BOI Letter ({len(f17_boi_batch)} Workers • ₹{tot_f17_boi:,.0f})",
-                    data=generate_bank_authority_letter_pdf("BOI", f17_boi_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: Transfer of Form XVII Wages ({wage_period_str}) to below A/C"),
-                    file_name=f"FormXVII_BOI_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
-                )
-        with dl_c2:
-            if f17_neft_batch and FPDF_AVAILABLE:
-                st.download_button(
-                    label=f"📥 Download Form XVII NEFT Letter ({len(f17_neft_batch)} Workers • ₹{tot_f17_neft:,.0f})",
-                    data=generate_bank_authority_letter_pdf("NEFT", f17_neft_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: NEFT Transfer of Form XVII Wages ({wage_period_str}) to below A/C"),
-                    file_name=f"FormXVII_NEFT_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
-                )
-
-        if np_boi_batch or np_neft_batch or np_missing_bank_list:
-            st.markdown("---")
-            st.markdown("###### 🏦 Bank Covering Letters — Set 2: Internal Non-Punch, Fixed & Differential Top-Up Payouts")
-            if np_missing_bank_list:
-                st.warning(f"⚠️ **{len(np_missing_bank_list)} Non-Punch / Top-Up workers** have no valid Bank A/C linked and will be paid via **Cash**:")
-                st.dataframe(pd.DataFrame(np_missing_bank_list), use_container_width=True, hide_index=True)
-
-            np_c1, np_c2 = st.columns(2)
-            with np_c1:
-                chq_no_np = st.text_input("Cheque Number (Internal Balance Payout)", value="238884", key="bank_chq_no_np").strip()
-            with np_c2:
-                chq_date_np = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key="bank_chq_dt_np").strip()
-
-            tot_np_boi = sum([r["AMOUNT"] for r in np_boi_batch])
-            tot_np_neft = sum([r["AMOUNT"] for r in np_neft_batch])
-
-            ndl_c1, ndl_c2 = st.columns(2)
-            with ndl_c1:
-                if np_boi_batch and FPDF_AVAILABLE:
-                    st.download_button(
-                        label=f"📥 Download Non-Punch / Top-Up BOI Letter ({len(np_boi_batch)} Workers • ₹{tot_np_boi:,.0f})",
-                        data=generate_bank_authority_letter_pdf("BOI", np_boi_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: Transfer of Balance / Non-Punch Wages ({wage_period_str}) to below A/C"),
-                        file_name=f"NonPunch_TopUp_BOI_Letter_{wage_period_str}.pdf", mime="application/pdf", type="secondary", use_container_width=True
-                    )
-            with ndl_c2:
-                if np_neft_batch and FPDF_AVAILABLE:
-                    st.download_button(
-                        label=f"📥 Download Non-Punch / Top-Up NEFT Letter ({len(np_neft_batch)} Workers • ₹{tot_np_neft:,.0f})",
-                        data=generate_bank_authority_letter_pdf("NEFT", np_neft_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: NEFT Transfer of Balance / Non-Punch Wages ({wage_period_str}) to below A/C"),
-                        file_name=f"NonPunch_TopUp_NEFT_Letter_{wage_period_str}.pdf", mime="application/pdf", type="secondary", use_container_width=True
-                    )
