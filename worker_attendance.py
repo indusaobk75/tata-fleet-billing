@@ -992,116 +992,173 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
             })
 
     elif fname.endswith(".pdf"):
+        # 1. Primary Method: pdfplumber bordered table & coordinate reader
         try:
             import pdfplumber
-            has_plumber = True
-        except ImportError:
-            has_plumber = False
-
-        if has_plumber:
             uploaded_file.seek(0)
             with pdfplumber.open(uploaded_file) as pdf:
                 for page in pdf.pages:
-                    words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
-                    if not words:
-                        continue
+                    tables = page.extract_tables() or []
+                    for tbl in tables:
+                        date_col_idx = {}
+                        sex_col_i = -1
+                        name_col_i = -1
+                        fath_col_i = -1
+                        tot_col_i = -1
+                        rem_col_i = -1
 
-                    day_x_centers = {}
-                    header_y_max = 0.0
-                    for w in words:
-                        txt_w = str(w["text"]).strip()
-                        if re.fullmatch(r"0?[1-9]|[12][0-9]|3[01]", txt_w) and float(w["top"]) < 230:
-                            d_val = int(txt_w)
-                            if 1 <= d_val <= max_days:
-                                cx = (float(w["x0"]) + float(w["x1"])) / 2.0
-                                if cx > 180:
-                                    day_x_centers[d_val] = cx
-                                    header_y_max = max(header_y_max, float(w["bottom"]))
+                        for r_i, row in enumerate(tbl):
+                            if not row:
+                                continue
+                            cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in row]
+                            for c_i, c_txt in enumerate(cells):
+                                cl = c_txt.lower()
+                                if "name of worker" in cl or (cl == "name"):
+                                    name_col_i = c_i
+                                elif "father" in cl or "husband" in cl:
+                                    fath_col_i = c_i
+                                elif cl == "sex":
+                                    sex_col_i = c_i
+                                elif "total" in cl and "attend" in cl:
+                                    tot_col_i = c_i
+                                elif "remark" in cl:
+                                    rem_col_i = c_i
+                                else:
+                                    c_digits = re.sub(r"\D", "", c_txt)
+                                    if c_digits in ["102", "107"]:
+                                        c_digits = c_digits[1:]
+                                    if c_digits.isdigit() and 1 <= int(c_digits) <= max_days and c_i >= 3:
+                                        date_col_idx[int(c_digits)] = c_i
 
-                    if len(day_x_centers) < 15:
-                        continue
+                            if sex_col_i >= 0 and len(date_col_idx) >= 15:
+                                # Parse data rows below header
+                                for data_row in tbl[r_i + 1:]:
+                                    if not data_row or len(data_row) <= sex_col_i:
+                                        continue
+                                    d_cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in data_row]
+                                    sex_v = d_cells[sex_col_i].lower()
+                                    if "male" not in sex_v and "female" not in sex_v:
+                                        continue
 
-                    min_grid_x = min(day_x_centers.values()) - 8.0
-                    max_grid_x = max(day_x_centers.values()) + 8.0
+                                    n_idx = name_col_i if name_col_i >= 0 else max(0, sex_col_i - 2)
+                                    f_idx = fath_col_i if fath_col_i >= 0 else max(0, sex_col_i - 1)
+                                    w_name = normalize_name_key(d_cells[n_idx]) if n_idx < len(d_cells) else ""
+                                    f_name = normalize_name_key(d_cells[f_idx]) if f_idx < len(d_cells) else ""
+                                    if not w_name or "TOTAL" in w_name:
+                                        continue
 
-                    sex_words = [
-                        w for w in words
-                        if str(w["text"]).strip().lower() in ["male", "female"] and float(w["top"]) > header_y_max
-                    ]
-                    sex_words.sort(key=lambda x: float(x["top"]))
+                                    punch_days_set = set()
+                                    for d_num, col_pos in date_col_idx.items():
+                                        if col_pos < len(d_cells):
+                                            mark = d_cells[col_pos].upper().strip()
+                                            if mark in ["P", "FLP", "NH", "NHP", "HD", "P/2"]:
+                                                punch_days_set.add(d_num)
 
-                    for idx_s, sw in enumerate(sex_words):
-                        y_mid = (float(sw["top"]) + float(sw["bottom"])) / 2.0
-                        prev_mid = ((float(sex_words[idx_s - 1]["top"]) + float(sex_words[idx_s - 1]["bottom"])) / 2.0) if idx_s > 0 else header_y_max
-                        next_mid = ((float(sex_words[idx_s + 1]["top"]) + float(sex_words[idx_s + 1]["bottom"])) / 2.0) if idx_s + 1 < len(sex_words) else (float(page.height) - 20.0)
+                                    cert_tot = None
+                                    if tot_col_i >= 0 and tot_col_i < len(d_cells):
+                                        t_num = pd.to_numeric(re.sub(r"\D", "", d_cells[tot_col_i]), errors="coerce")
+                                        if pd.notna(t_num) and 0 <= float(t_num) <= max_days:
+                                            cert_tot = float(t_num)
 
-                        band_top = max(header_y_max + 1.0, (prev_mid + y_mid) / 2.0)
-                        band_bot = (y_mid + next_mid) / 2.0
+                                    rem_txt = d_cells[rem_col_i] if (rem_col_i >= 0 and rem_col_i < len(d_cells)) else " ".join(d_cells[sex_col_i + 1:])
+                                    p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", rem_txt, re.IGNORECASE)
+                                    flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", rem_txt, re.IGNORECASE)
+                                    nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", rem_txt, re.IGNORECASE)
+                                    rem_sum = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
 
-                        band_words = [
-                            w for w in words
-                            if band_top <= ((float(w["top"]) + float(w["bottom"])) / 2.0) < band_bot
-                        ]
+                                    final_cnt = cert_tot if (cert_tot is not None and cert_tot > 0) else (rem_sum if rem_sum > 0 else float(len(punch_days_set)))
+                                    if final_cnt <= 0:
+                                        continue
 
-                        sex_x0 = float(sw["x0"])
-                        left_words = [w for w in band_words if float(w["x1"]) <= sex_x0 + 2.0 and float(w["x0"]) > 28.0]
-                        left_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
-
-                        if not left_words:
-                            continue
-                        x_split = min(w["x0"] for w in left_words) + ((sex_x0 - min(w["x0"] for w in left_words)) * 0.52)
-                        name_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) < x_split and not w["text"].strip().isdigit()]
-                        fath_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) >= x_split and not w["text"].strip().isdigit()]
-
-                        w_name = normalize_name_key(" ".join(name_toks))
-                        f_name = normalize_name_key(" ".join(fath_toks))
-                        if not w_name or "TOTAL" in w_name:
-                            continue
-
-                        right_words = [w for w in band_words if float(w["x0"]) > max_grid_x]
-                        right_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
-
-                        cert_total_att = None
-                        for rw in right_words:
-                            rt = str(rw["text"]).strip()
-                            if rt.isdigit() and 0 <= int(rt) <= max_days:
-                                cert_total_att = float(rt)
+                                    punch_dates = [f"{target_ym}-{d_n:02d}" for d_n in sorted(punch_days_set)]
+                                    parsed_records.append({
+                                        "Worker_Name": w_name,
+                                        "Father_Husband_Name": f_name,
+                                        "Punch_Days_Count": float(final_cnt),
+                                        "Punch_Dates_List": ",".join(punch_dates)
+                                    })
                                 break
+        except Exception:
+            parsed_records = []
 
-                        right_txt = " ".join([w["text"].strip() for w in right_words])
-                        p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
-                        flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
-                        nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+        # 2. Automatic pypdf Fallback (if pdfplumber is not installed or table structure differs)
+        if not parsed_records and PYPDF_AVAILABLE:
+            uploaded_file.seek(0)
+            reader = pypdf.PdfReader(uploaded_file)
+            full_lines = []
+            ignore_kw = [
+                "FORM XVI", "MUSTER ROLL", "Name and address", "WAGES PERIOD",
+                "West Bokaro", "INDU SAO", "Serial No", "Father", "Husband",
+                "Name of", "Worker", "DATES", "Total", "Remark", "Attendan",
+                "Nature and location", "Principal Employer", "Establishment", "For the Month"
+            ]
+            for page in reader.pages:
+                txt = page.extract_text() or ""
+                for raw_ln in txt.split("\n"):
+                    ln = raw_ln.strip()
+                    if not ln or any(k.lower() in ln.lower() for k in ignore_kw):
+                        continue
+                    if re.match(r"^(01|1\s+2\s+3\s+4|16\s+15|17\s+18|19\s+20)", ln):
+                        continue
+                    full_lines.append(ln)
 
-                        rem_p_cnt = 0.0
-                        if p_rem:
-                            rem_p_cnt += float(p_rem.group(1))
-                        if flp_rem:
-                            rem_p_cnt += float(flp_rem.group(1))
-                        if nh_rem:
-                            rem_p_cnt += float(nh_rem.group(1))
+            entries = []
+            cur_buf = []
+            for ln in full_lines:
+                if re.match(r"^\d{1,3}\s+[A-Za-z]", ln) and cur_buf:
+                    entries.append(" ".join(cur_buf))
+                    cur_buf = [ln]
+                else:
+                    cur_buf.append(ln)
+            if cur_buf:
+                entries.append(" ".join(cur_buf))
 
-                        grid_words = [w for w in band_words if min_grid_x <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= max_grid_x]
-                        punch_days_set = set()
-                        for gw in grid_words:
-                            gt = str(gw["text"]).strip().upper().rstrip(",.")
-                            if gt in ["P", "FLP", "NH", "NHP", "HD", "P/2"]:
-                                g_cx = (float(gw["x0"]) + float(gw["x1"])) / 2.0
-                                nearest_d = min(day_x_centers.keys(), key=lambda d: abs(day_x_centers[d] - g_cx))
-                                if abs(day_x_centers[nearest_d] - g_cx) <= 10.0:
-                                    punch_days_set.add(nearest_d)
+            for ent in entries:
+                ent_clean = re.sub(r"\s+", " ", ent).strip()
+                g_match = re.search(r"\b(Male|Female)\b", ent_clean, re.IGNORECASE)
+                if not g_match:
+                    continue
 
-                        final_count = cert_total_att if (cert_total_att is not None and cert_total_att > 0) else (rem_p_cnt if rem_p_cnt > 0 else float(len(punch_days_set)))
-                        if final_count <= 0:
-                            continue
+                prefix_part = ent_clean[:g_match.start()].strip()
+                suffix_part = ent_clean[g_match.end():].strip()
+                prefix_no_sl = re.sub(r"^\d{1,3}\s+", "", prefix_part).strip()
+                name_words = [w for w in prefix_no_sl.split() if not w.isdigit()]
+                if len(name_words) < 2:
+                    continue
 
-                        punch_dates = [f"{target_ym}-{d_n:02d}" for d_n in sorted(punch_days_set)]
-                        parsed_records.append({
-                            "Worker_Name": w_name,
-                            "Father_Husband_Name": f_name,
-                            "Punch_Days_Count": float(final_count),
-                            "Punch_Dates_List": ",".join(punch_dates)
-                        })
+                if len(name_words) == 2:
+                    w_name, f_name = name_words[0].upper(), name_words[1].upper()
+                elif len(name_words) == 3:
+                    w_name, f_name = " ".join(name_words[:2]).upper(), name_words[2].upper()
+                else:
+                    w_name, f_name = " ".join(name_words[:-2]).upper(), " ".join(name_words[-2:]).upper()
+
+                p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", suffix_part, re.IGNORECASE)
+                flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", suffix_part, re.IGNORECASE)
+                nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", suffix_part, re.IGNORECASE)
+                rem_p_total = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
+
+                rem_start_match = re.search(r"\b(P|FLP|NHP?|O|Ab)\s*:", suffix_part, re.IGNORECASE)
+                cells_part = suffix_part[:rem_start_match.start()].strip() if rem_start_match else suffix_part
+                toks = cells_part.split()
+
+                cert_tot_att = None
+                for tk in toks:
+                    tk_up = tk.upper().rstrip(",.")
+                    if tk_up.isdigit() and 1 <= int(tk_up) <= max_days:
+                        cert_tot_att = float(tk_up)
+                        break
+
+                final_cnt = cert_tot_att if (cert_tot_att is not None and cert_tot_att > 0) else rem_p_total
+                if final_cnt <= 0:
+                    continue
+
+                parsed_records.append({
+                    "Worker_Name": normalize_name_key(w_name),
+                    "Father_Husband_Name": normalize_name_key(f_name),
+                    "Punch_Days_Count": float(final_cnt),
+                    "Punch_Dates_List": ""
+                })
 
     return pd.DataFrame(parsed_records)
 
