@@ -992,96 +992,125 @@ def parse_tata_form_xvi_file(uploaded_file, target_ym):
             })
 
     elif fname.endswith(".pdf"):
-        # 1. Primary Method: pdfplumber bordered table & coordinate reader
+        # Primary: Word-coordinate grid reader via pdfplumber (handles 28/30/31 days accurately)
         try:
             import pdfplumber
             uploaded_file.seek(0)
             with pdfplumber.open(uploaded_file) as pdf:
                 for page in pdf.pages:
-                    tables = page.extract_tables() or []
-                    for tbl in tables:
-                        date_col_idx = {}
-                        sex_col_i = -1
-                        name_col_i = -1
-                        fath_col_i = -1
-                        tot_col_i = -1
-                        rem_col_i = -1
+                    words = page.extract_words(keep_blank_chars=False, use_text_flow=False)
+                    if not words:
+                        continue
 
-                        for r_i, row in enumerate(tbl):
-                            if not row:
-                                continue
-                            cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in row]
-                            for c_i, c_txt in enumerate(cells):
-                                cl = c_txt.lower()
-                                if "name of worker" in cl or (cl == "name"):
-                                    name_col_i = c_i
-                                elif "father" in cl or "husband" in cl:
-                                    fath_col_i = c_i
-                                elif cl == "sex":
-                                    sex_col_i = c_i
-                                elif "total" in cl and "attend" in cl:
-                                    tot_col_i = c_i
-                                elif "remark" in cl:
-                                    rem_col_i = c_i
-                                else:
-                                    c_digits = re.sub(r"\D", "", c_txt)
-                                    if c_digits in ["102", "107"]:
-                                        c_digits = c_digits[1:]
-                                    if c_digits.isdigit() and 1 <= int(c_digits) <= max_days and c_i >= 3:
-                                        date_col_idx[int(c_digits)] = c_i
+                    sex_hdr = [w for w in words if str(w["text"]).strip().upper() == "SEX" and float(w["top"]) < 260]
+                    if sex_hdr:
+                        hdr_y_mid = (float(sex_hdr[0]["top"]) + float(sex_hdr[0]["bottom"])) / 2.0
+                        sex_hdr_x1 = float(sex_hdr[0]["x1"])
+                    else:
+                        hdr_y_mid = 140.0
+                        sex_hdr_x1 = 135.0
 
-                            if sex_col_i >= 0 and len(date_col_idx) >= 15:
-                                # Parse data rows below header
-                                for data_row in tbl[r_i + 1:]:
-                                    if not data_row or len(data_row) <= sex_col_i:
-                                        continue
-                                    d_cells = [re.sub(r"\s+", " ", str(c or "")).strip() for c in data_row]
-                                    sex_v = d_cells[sex_col_i].lower()
-                                    if "male" not in sex_v and "female" not in sex_v:
-                                        continue
+                    day_x_centers = {}
+                    header_y_max = hdr_y_mid + 8.0
+                    for w in words:
+                        w_top = float(w["top"])
+                        w_bot = float(w["bottom"])
+                        w_ymid = (w_top + w_bot) / 2.0
+                        w_cx = (float(w["x0"]) + float(w["x1"])) / 2.0
+                        if abs(w_ymid - hdr_y_mid) <= 18.0 and w_cx > sex_hdr_x1:
+                            txt_w = re.sub(r"\D", "", str(w["text"]).strip())
+                            if txt_w in ["102", "107"]:
+                                txt_w = txt_w[1:]
+                            if txt_w.isdigit():
+                                d_val = int(txt_w)
+                                if 1 <= d_val <= max_days:
+                                    day_x_centers[d_val] = w_cx
+                                    header_y_max = max(header_y_max, w_bot)
 
-                                    n_idx = name_col_i if name_col_i >= 0 else max(0, sex_col_i - 2)
-                                    f_idx = fath_col_i if fath_col_i >= 0 else max(0, sex_col_i - 1)
-                                    w_name = normalize_name_key(d_cells[n_idx]) if n_idx < len(d_cells) else ""
-                                    f_name = normalize_name_key(d_cells[f_idx]) if f_idx < len(d_cells) else ""
-                                    if not w_name or "TOTAL" in w_name:
-                                        continue
+                    if len(day_x_centers) < 15:
+                        continue
 
-                                    punch_days_set = set()
-                                    for d_num, col_pos in date_col_idx.items():
-                                        if col_pos < len(d_cells):
-                                            mark = d_cells[col_pos].upper().strip()
-                                            if mark in ["P", "FLP", "NH", "NHP", "HD", "P/2"]:
-                                                punch_days_set.add(d_num)
+                    sorted_days = sorted(day_x_centers.keys())
+                    col_step = (day_x_centers[sorted_days[-1]] - day_x_centers[sorted_days[0]]) / max(1, (sorted_days[-1] - sorted_days[0]))
+                    min_grid_x = day_x_centers[sorted_days[0]] - (col_step * 0.6)
+                    max_grid_x = day_x_centers[sorted_days[-1]] + (col_step * 0.6)
 
-                                    cert_tot = None
-                                    if tot_col_i >= 0 and tot_col_i < len(d_cells):
-                                        t_num = pd.to_numeric(re.sub(r"\D", "", d_cells[tot_col_i]), errors="coerce")
-                                        if pd.notna(t_num) and 0 <= float(t_num) <= max_days:
-                                            cert_tot = float(t_num)
+                    sex_words = [
+                        w for w in words
+                        if str(w["text"]).strip().lower() in ["male", "female"] and float(w["top"]) > header_y_max
+                    ]
+                    sex_words.sort(key=lambda x: float(x["top"]))
 
-                                    rem_txt = d_cells[rem_col_i] if (rem_col_i >= 0 and rem_col_i < len(d_cells)) else " ".join(d_cells[sex_col_i + 1:])
-                                    p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", rem_txt, re.IGNORECASE)
-                                    flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", rem_txt, re.IGNORECASE)
-                                    nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", rem_txt, re.IGNORECASE)
-                                    rem_sum = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
+                    for idx_s, sw in enumerate(sex_words):
+                        y_mid = (float(sw["top"]) + float(sw["bottom"])) / 2.0
+                        prev_mid = ((float(sex_words[idx_s - 1]["top"]) + float(sex_words[idx_s - 1]["bottom"])) / 2.0) if idx_s > 0 else header_y_max
+                        next_mid = ((float(sex_words[idx_s + 1]["top"]) + float(sex_words[idx_s + 1]["bottom"])) / 2.0) if idx_s + 1 < len(sex_words) else (float(page.height) - 25.0)
 
-                                    final_cnt = cert_tot if (cert_tot is not None and cert_tot > 0) else (rem_sum if rem_sum > 0 else float(len(punch_days_set)))
-                                    if final_cnt <= 0:
-                                        continue
+                        band_top = max(header_y_max + 1.0, (prev_mid + y_mid) / 2.0)
+                        band_bot = (y_mid + next_mid) / 2.0
 
-                                    punch_dates = [f"{target_ym}-{d_n:02d}" for d_n in sorted(punch_days_set)]
-                                    parsed_records.append({
-                                        "Worker_Name": w_name,
-                                        "Father_Husband_Name": f_name,
-                                        "Punch_Days_Count": float(final_cnt),
-                                        "Punch_Dates_List": ",".join(punch_dates)
-                                    })
+                        band_words = [
+                            w for w in words
+                            if band_top <= ((float(w["top"]) + float(w["bottom"])) / 2.0) < band_bot
+                        ]
+
+                        sex_x0 = float(sw["x0"])
+                        left_words = [w for w in band_words if float(w["x1"]) <= sex_x0 + 2.0 and float(w["x0"]) > 32.0]
+                        left_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
+                        if not left_words:
+                            continue
+
+                        min_lx = min(float(w["x0"]) for w in left_words)
+                        x_split = min_lx + ((sex_x0 - min_lx) * 0.52)
+                        name_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) < x_split and not w["text"].strip().isdigit()]
+                        fath_toks = [w["text"].strip() for w in left_words if ((float(w["x0"]) + float(w["x1"])) / 2.0) >= x_split and not w["text"].strip().isdigit()]
+
+                        w_name = normalize_name_key(" ".join(name_toks))
+                        f_name = normalize_name_key(" ".join(fath_toks))
+                        if not w_name or "TOTAL" in w_name:
+                            continue
+
+                        right_words = [w for w in band_words if float(w["x0"]) > max_grid_x]
+                        right_words.sort(key=lambda w: (round(float(w["top"]) / 4.0), float(w["x0"])))
+
+                        cert_total_att = None
+                        for rw in right_words:
+                            rt = str(rw["text"]).strip()
+                            if rt.isdigit() and 0 <= int(rt) <= max_days:
+                                cert_total_att = float(rt)
                                 break
+
+                        right_txt = " ".join([w["text"].strip() for w in right_words])
+                        p_rem = re.search(r"(?<![A-Z])P\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+                        flp_rem = re.search(r"FLP\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+                        nh_rem = re.search(r"NHP?\s*:\s*-?\s*(\d+)", right_txt, re.IGNORECASE)
+                        rem_p_cnt = (float(p_rem.group(1)) if p_rem else 0.0) + (float(flp_rem.group(1)) if flp_rem else 0.0) + (float(nh_rem.group(1)) if nh_rem else 0.0)
+
+                        grid_words = [w for w in band_words if min_grid_x <= ((float(w["x0"]) + float(w["x1"])) / 2.0) <= max_grid_x]
+                        punch_days_set = set()
+                        for gw in grid_words:
+                            gt = str(gw["text"]).strip().upper().rstrip(",.")
+                            if gt in ["P", "FLP", "NH", "NHP", "HD", "P/2"]:
+                                g_cx = (float(gw["x0"]) + float(gw["x1"])) / 2.0
+                                nearest_d = min(day_x_centers.keys(), key=lambda d: abs(day_x_centers[d] - g_cx))
+                                if abs(day_x_centers[nearest_d] - g_cx) <= (col_step * 0.65):
+                                    punch_days_set.add(nearest_d)
+
+                        final_count = cert_total_att if (cert_total_att is not None and cert_total_att > 0) else (rem_p_cnt if rem_p_cnt > 0 else float(len(punch_days_set)))
+                        if final_count <= 0:
+                            continue
+
+                        punch_dates = [f"{target_ym}-{d_n:02d}" for d_n in sorted(punch_days_set)]
+                        parsed_records.append({
+                            "Worker_Name": w_name,
+                            "Father_Husband_Name": f_name,
+                            "Punch_Days_Count": float(final_count),
+                            "Punch_Dates_List": ",".join(punch_dates)
+                        })
         except Exception:
             parsed_records = []
 
-        # 2. Automatic pypdf Fallback (if pdfplumber is not installed or table structure differs)
+        # Fallback: pypdf text extraction (guaranteed to extract all active workers even if pdfplumber is absent)
         if not parsed_records and PYPDF_AVAILABLE:
             uploaded_file.seek(0)
             reader = pypdf.PdfReader(uploaded_file)
@@ -2539,7 +2568,8 @@ def render_attendance_module(
                     file_name=f"M_s_INDU_SAO_Master_Roster_{datetime.date.today().strftime('%Y%m%d')}.{roster_ext}",
                     mime=roster_mime,
                     type="secondary"
-                )# 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
+                )
+                # 4. DAILY FIELD MUSTER ROLL (DAILY + WORKER-WISE FULL MONTH + BULK EXCEL)
     elif current_view == "Daily Muster Roll (Field Attendance)":
         st.markdown("#### Daily Field Muster Roll")
         st.caption("Daily Entry, Worker-Wise Full Month Calendar, Bulk Monthly Excel Upload, and 90-Day Audit Trail")
@@ -3612,6 +3642,9 @@ def render_attendance_module(
         f16_month_df = f16_df[f16_df["Wages_Period"].apply(period_matches)].copy() if (not f16_df.empty and "Wages_Period" in f16_df.columns) else pd.DataFrame(columns=TATA_FORM_XVI_COLS)
         is_f16_uploaded_for_month = (not f16_month_df.empty)
 
+        f17_month_saved = tata_df[tata_df["Wages_Period"].apply(period_matches)].copy() if (not tata_df.empty and "Wages_Period" in tata_df.columns) else pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
+        is_f17_saved = (not f17_month_saved.empty)
+
         payroll_results = compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg, fuel_map)
         recon_rows = []
         f17_boi_batch, f17_neft_batch = [], []
@@ -3701,8 +3734,9 @@ def render_attendance_module(
                     })
 
         # CLEAN 4-TAB ORGANIZED WORKSPACE
+        sync_badge = f"XVI {'✅' if is_f16_uploaded_for_month else '⚠️'} | XVII {'✅' if is_f17_saved else '⚠️'}"
         tab_sync, tab_recon, tab_payouts, tab_fuel = st.tabs([
-            f"📥 1. Form XVI & XVII Sync ({'✅ Synced' if is_f16_uploaded_for_month else '⚠️ Pending'})",
+            f"📥 1. Form XVI & XVII Sync ({sync_badge})",
             f"📊 2. Payroll & Reconciliation ({len(recon_rows)})",
             "🧾 3. Salary Slips & Bank Letters",
             f"⛽ 4. Fuel Allowance ({len(fuel_map)})"
@@ -3842,7 +3876,7 @@ def render_attendance_module(
                                 st.rerun()
 
             if is_f16_uploaded_for_month:
-                with st.expander("🔍 View Form XVI Biometric Audit Report", expanded=False):
+                with st.expander(f"🔍 View Form XVI Biometric Audit Report ({len(f16_month_df)} Records)", expanded=False):
                     audit_rows = []
                     m_ym = muster_df[muster_df["Date"].astype(str).str.startswith(target_ym)].copy() if (not muster_df.empty and "Date" in muster_df.columns) else pd.DataFrame()
                     if not m_ym.empty:
@@ -3902,7 +3936,30 @@ def render_attendance_module(
             st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
 
             with st.container(border=True):
-                st.markdown(f"###### Step 2: Import Tata Steel FORM XVII (Register of Wages — {wage_period_str})")
+                st.markdown(
+                    f"###### Step 2: Import Tata Steel FORM XVII (Register of Wages — {wage_period_str}) — "
+                    f"{'✅ Saved' if is_f17_saved else '⚠️ Pending'}"
+                )
+
+                if is_f17_saved:
+                    saved_cnt_17 = len(f17_month_saved)
+                    saved_days_17 = pd.to_numeric(f17_month_saved["Approved_Days"], errors="coerce").fillna(0.0).sum()
+                    saved_net_17 = pd.to_numeric(f17_month_saved["Net_Amount_Paid"], errors="coerce").fillna(0.0).sum()
+                    last_up_17 = str(f17_month_saved["Uploaded_At"].iloc[-1]) if "Uploaded_At" in f17_month_saved.columns else ""
+                    st.success(
+                        f"✅ **Form XVII Active for {wage_period_str}:** **{saved_cnt_17} Workers** • "
+                        f"Total Approved Days: **{saved_days_17:.0f}** • Total Net Wages: **₹{saved_net_17:,.0f}**"
+                        + (f" *(Last Updated: {last_up_17})*" if last_up_17 else "")
+                    )
+                    with st.expander(f"📋 View Saved Form XVII Records ({saved_cnt_17} Workers)", expanded=False):
+                        disp_17_cols = [c for c in ["Worker_ID", "Worker_Name", "Register_Sl_No", "Approved_Days", "Net_Amount_Paid", "Uploaded_At"] if c in f17_month_saved.columns]
+                        st.dataframe(f17_month_saved[disp_17_cols], use_container_width=True, hide_index=True)
+                        if is_admin and st.button(f"🗑️ Clear {wage_period_str} Form XVII Data", type="secondary", key=f"clr_f17_{target_ym}"):
+                            rem_tata = tata_df[~tata_df["Wages_Period"].apply(period_matches)].copy()
+                            if save_fn("tata_form_xvii", rem_tata[TATA_COMPLIANCE_COLS]):
+                                st.success(f"Cleared Form XVII data for {wage_period_str}.")
+                                st.rerun()
+
                 if not is_f16_uploaded_for_month:
                     st.info("Upload and sync Form XVI in Step 1 above first.")
                 else:
@@ -3927,14 +3984,16 @@ def render_attendance_module(
                             x_df = xl.parse(target_sheet, dtype=str)
                             x_df.columns = [str(c).strip().replace(" ", "_") for c in x_df.columns]
 
-                        if not x_df.empty and ("Net_Amount_Paid" in x_df.columns or "Net_Amount" in x_df.columns):
+                        if x_df.empty or ("Net_Amount_Paid" not in x_df.columns and "Net_Amount" not in x_df.columns):
+                            st.error("Unable to extract wage records from this Form XVII file. Please verify the file format.")
+                        else:
                             net_col = "Net_Amount_Paid" if "Net_Amount_Paid" in x_df.columns else "Net_Amount"
                             name_col_guess = "Worker_Name" if "Worker_Name" in x_df.columns else ("Name_of_Workman" if "Name_of_Workman" in x_df.columns else ("Name" if "Name" in x_df.columns else None))
                             if name_col_guess:
                                 x_df = x_df[~x_df[name_col_guess].astype(str).str.upper().str.contains("TOTAL", na=False)].reset_index(drop=True)
 
                             net_sum = pd.to_numeric(x_df[net_col], errors="coerce").fillna(0).sum()
-                            st.success(f"Extracted {len(x_df)} records • Net Payable: ₹{net_sum:,.0f}")
+                            st.info(f"📄 Ready to Import: **{len(x_df)} records** • Net Payable: **₹{net_sum:,.0f}**")
 
                             full_w_all = load_fn("worker_master")
                             resolved_f17_wids = {}
