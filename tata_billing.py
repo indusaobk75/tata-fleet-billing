@@ -179,7 +179,7 @@ def compute_shift_and_ot(date_str, start_t, end_t, m_start, m_end, bd_hrs, remar
         disp_shift = "0"
         billable_shift = 0.0
         ot_hours = 0.0
-    elif "NO WORK" in rem_upper or "NO WORK" in clean_start_up:
+    elif "NO WORK" in rem_upper or "NO WORK" in clean_start_up or (t_in is None and t_out is None and run_units == 0):
         disp_shift = "0"
         billable_shift = 0.0
         ot_hours = 0.0
@@ -216,7 +216,7 @@ def get_tenure_calendar_metrics(start_dt, end_dt):
     return total_days, sundays_count, base_shifts
 
 
-def generate_tenure_statement(vehicle_no, start_dt, end_dt, raw_logs_df):
+def generate_tenure_statement(vehicle_no, start_dt, end_dt, raw_logs_df, preserve_saved=True):
     if raw_logs_df is None or raw_logs_df.empty or "Vehicle_No" not in raw_logs_df.columns:
         veh_logs = pd.DataFrame()
     else:
@@ -252,6 +252,30 @@ def generate_tenure_statement(vehicle_no, start_dt, end_dt, raw_logs_df):
                 r.get("BREAKDOWN_TIME_HRS", 0),
                 raw_rem,
             )
+
+            # Preserve exact saved Shift & OT values if already stored in logsheet so Abstract & Statement never diverge
+            if preserve_saved:
+                saved_s_raw = str(r.get("NO_OF_SHIFTS", "")).strip()
+                if saved_s_raw != "" and saved_s_raw.lower() not in ["nan", "none", "null", "-"]:
+                    try:
+                        s_num = float(saved_s_raw)
+                        disp_s = "0" if s_num == 0 else ("1" if s_num == 1.0 else f"{s_num:.2f}")
+                    except Exception:
+                        pass
+
+                saved_ot_raw = str(r.get("OVERTIME_HRS", "")).strip()
+                if saved_ot_raw != "" and saved_ot_raw.lower() not in ["nan", "none", "null", "-"]:
+                    try:
+                        ot = round(float(saved_ot_raw), 2)
+                    except Exception:
+                        pass
+
+                saved_run_raw = str(r.get("TOTAL_RUNNING_KM", "")).strip()
+                if saved_run_raw != "" and saved_run_raw.lower() not in ["nan", "none", "null", "-"]:
+                    try:
+                        r_units = round(float(saved_run_raw), 2)
+                    except Exception:
+                        pass
 
             s_12hr = format_12hr_time(raw_s) if raw_s != "-" else "-"
             e_12hr = format_12hr_time(raw_e) if raw_e != "-" else "-"
@@ -346,7 +370,7 @@ def detect_meter_gap_notes(stmt_df):
 
 
 def _extract_equipment_tokens(text_str):
-    """Extracts normalized equipment keywords so 'Hywa' never mixes with 'Excavator'."""
+    """Extracts normalized equipment keywords so 'Camper' never mixes with 'Backhoe/JCB' or 'Hywa'."""
     s = re.sub(r"[^A-Z0-9\s]", " ", str(text_str or "").upper())
     s = s.replace("TRAILOR", "TRAILER")
     words = set(s.split())
@@ -354,9 +378,67 @@ def _extract_equipment_tokens(text_str):
         "WITH", "BREAKER", "CAPACITY", "SHIFT", "MONTH", "MONTHS", "HOURS", "HOUR",
         "OVERTIME", "OT", "HIRING", "CHARGES", "FOR", "AND", "CLASS", "FUEL",
         "REIMBURSEMENT", "REIMBURESHMENT", "RUNNING", "TYRES", "TYRE", "LITRES",
-        "LITRE", "VEHICLE", "SUPPORT", "GENERAL", "LUMPSUM"
+        "LITRE", "VEHICLE", "SUPPORT", "GENERAL", "LUMPSUM", "PER"
     }
     return {w for w in words if len(w) >= 3 and w not in stop_words}
+
+
+def resolve_vehicle_rates(v_fam, rate_dict, live_do_df):
+    """
+    Matches Equipment_Family ('Camper', 'Backhoe / JCB', etc.) accurately against:
+    1) Commercial Rate Master (`rate_dict`) via exact + token overlap ('Camper' -> 'Camper (Support Vehicle)'), and
+    2) Active DO line items (`live_do_df`) filtered strictly to that equipment family.
+    """
+    fam_clean = str(v_fam or "").strip()
+    fam_up = fam_clean.upper()
+    fam_tokens = _extract_equipment_tokens(fam_clean)
+
+    m_rate_val = 0.0
+    ot_rate_val = 0.0
+
+    # 1. Exact match in Commercial Rate Master
+    if fam_clean in rate_dict:
+        m_rate_val = float(rate_dict[fam_clean].get("m_rate", 0.0) or 0.0)
+        ot_rate_val = float(rate_dict[fam_clean].get("ot_rate", 0.0) or 0.0)
+    else:
+        # 2. Token/substring match in Commercial Rate Master (e.g., 'Camper' -> 'Camper (Support Vehicle)')
+        best_score = 0
+        best_preset = None
+        for cat_name, preset in rate_dict.items():
+            cat_up = str(cat_name).upper()
+            cat_tokens = _extract_equipment_tokens(cat_name)
+            score = len(fam_tokens.intersection(cat_tokens))
+            if fam_up and len(fam_up) >= 4 and (fam_up in cat_up or cat_up in fam_up):
+                score += 2
+            if score > best_score:
+                best_score = score
+                best_preset = preset
+        if best_preset:
+            m_rate_val = float(best_preset.get("m_rate", 0.0) or 0.0)
+            ot_rate_val = float(best_preset.get("ot_rate", 0.0) or 0.0)
+
+    # 3. Fallback / Override from matching DO lines ONLY for this equipment family (never Line 10 blindly!)
+    if live_do_df is not None and not live_do_df.empty and (m_rate_val == 0.0 or ot_rate_val == 0.0):
+        matched_do_rows = []
+        for _, dr in live_do_df.iterrows():
+            d_desc = str(dr.get("Description", "")).upper()
+            d_fam = str(dr.get("Equipment_Family", "")).upper().strip()
+            d_tokens = _extract_equipment_tokens(f"{d_fam} {d_desc}")
+            if (fam_up and len(fam_up) >= 4 and (fam_up in d_desc or fam_up == d_fam)) or len(fam_tokens.intersection(d_tokens)) > 0:
+                matched_do_rows.append(dr)
+
+        if matched_do_rows:
+            fam_do_df = pd.DataFrame(matched_do_rows)
+            if m_rate_val == 0.0:
+                m_rows = fam_do_df[fam_do_df["Unit"].astype(str).str.upper().str.contains("MONTH")]
+                if not m_rows.empty:
+                    m_rate_val = float(m_rows.iloc[0].get("Rate", 0.0) or 0.0)
+            if ot_rate_val == 0.0:
+                ot_rows = fam_do_df[fam_do_df["Unit"].astype(str).str.upper().str.contains("HOUR")]
+                if not ot_rows.empty:
+                    ot_rate_val = float(ot_rows.iloc[0].get("Rate", 0.0) or 0.0)
+
+    return m_rate_val, ot_rate_val
 
 
 def match_do_line_to_vehicles(row, veh_metrics):
@@ -1263,7 +1345,7 @@ def render_billing_module(current_view, load_fn, save_fn):
             veh_metrics = {}
 
             for v in assigned_vehs:
-                v_statement = generate_tenure_statement(v, start_date_input, end_date_input, df_logs)
+                v_statement = generate_tenure_statement(v, start_date_input, end_date_input, df_logs, preserve_saved=True)
                 veh_full_statements[v] = v_statement
 
                 v_row_match = assigned_vehs_df[assigned_vehs_df["Vehicle_No"] == v]
@@ -1275,19 +1357,7 @@ def render_billing_module(current_view, load_fn, save_fn):
                     f_factor = float(v_row_match.iloc[0].get("Consumption_Factor", 0.0) or 0.0)
                     v_fam = str(v_row_match.iloc[0].get("Equipment_Family", "General")).strip()
 
-                rule_preset = rate_dict.get(v_fam, {})
-                m_rate_val = rule_preset.get("m_rate", 0.0)
-                ot_rate_val = rule_preset.get("ot_rate", 0.0)
-
-                if m_rate_val == 0.0 and not live_do_view.empty:
-                    m_row = live_do_view[live_do_view["Unit"].astype(str).str.upper().str.contains("MONTH")]
-                    if not m_row.empty:
-                        m_rate_val = float(m_row.iloc[0].get("Rate", 0.0) or 0.0)
-
-                if ot_rate_val == 0.0 and not live_do_view.empty:
-                    ot_row = live_do_view[live_do_view["Unit"].astype(str).str.upper().str.contains("HOUR")]
-                    if not ot_row.empty:
-                        ot_rate_val = float(ot_row.iloc[0].get("Rate", 0.0) or 0.0)
+                m_rate_val, ot_rate_val = resolve_vehicle_rates(v_fam, rate_dict, live_do_view)
 
                 v_shifts = 0.0
                 v_ot = 0.0
@@ -1682,7 +1752,7 @@ def render_billing_module(current_view, load_fn, save_fn):
             b_meta = {}
 
             for v in assigned_v:
-                v_stmt = generate_tenure_statement(v, start_dt_calc, end_dt_calc, df_logs)
+                v_stmt = generate_tenure_statement(v, start_dt_calc, end_dt_calc, df_logs, preserve_saved=True)
                 v_s_chk = pd.to_numeric(v_stmt["NO_OF_SHIFTS"], errors="coerce").fillna(0.0).sum()
                 v_o_chk = pd.to_numeric(v_stmt["OVERTIME_HRS"], errors="coerce").fillna(0.0).sum()
                 v_r_chk = pd.to_numeric(v_stmt["TOTAL_RUNNING_KM"], errors="coerce").fillna(0.0).sum()
@@ -1700,18 +1770,7 @@ def render_billing_module(current_view, load_fn, save_fn):
                     f_fc = float(v_row_m.iloc[0].get("Consumption_Factor", 0.0) or 0.0)
                     v_fm = str(v_row_m.iloc[0].get("Equipment_Family", "General")).strip()
 
-                r_pres = rate_dict.get(v_fm, {})
-                m_rate_val = r_pres.get("m_rate", 0.0)
-                ot_rate_val = r_pres.get("ot_rate", 0.0)
-
-                if m_rate_val == 0.0 and not live_pos.empty:
-                    m_r = live_pos[live_pos["Unit"].astype(str).str.upper().str.contains("MONTH")]
-                    if not m_r.empty:
-                        m_rate_val = float(m_r.iloc[0].get("Rate", 0.0) or 0.0)
-                if ot_rate_val == 0.0 and not live_pos.empty:
-                    ot_r = live_pos[live_pos["Unit"].astype(str).str.upper().str.contains("HOUR")]
-                    if not ot_r.empty:
-                        ot_rate_val = float(ot_r.iloc[0].get("Rate", 0.0) or 0.0)
+                m_rate_val, ot_rate_val = resolve_vehicle_rates(v_fm, rate_dict, live_pos)
 
                 b_meta[v] = {
                     "type": f_tp, "factor": f_fc, "m_rate": m_rate_val,
