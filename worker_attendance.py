@@ -1724,33 +1724,33 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     pdf.add_page()
     letterhead_fn(pdf)
 
-    left_m = 12.0
+left_m = 12.0
     right_m = 12.0
     usable_w = 210.0 - left_m - right_m  # 186 mm
     pdf.set_left_margin(left_m)
     pdf.set_right_margin(right_m)
-    pdf.set_xy(left_m, 67.5)  # Clean start below letterhead (no overlap)
+    pdf.set_xy(left_m, 56.0)  # Shifts entire content block cleanly up right under the letterhead
 
     pdf.set_font("Helvetica", "B", 10.0)
-    pdf.cell(120, 4.6, "To,", ln=False)
-    pdf.cell(66, 4.6, f"Date: {cheque_date}", align="R", ln=True)
+    pdf.cell(120, 4.4, "To,", ln=False)
+    pdf.cell(66, 4.4, f"Date: {cheque_date}", align="R", ln=True)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 4.6, "The Branch Manager,", ln=True)
+    pdf.cell(usable_w, 4.4, "The Branch Manager,", ln=True)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 4.6, "Bank of India", ln=True)
+    pdf.cell(usable_w, 4.4, "Bank of India", ln=True)
 
-    pdf.ln(1.8)
+    pdf.ln(1.2)
     pdf.set_font("Helvetica", "BU", 10.5)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 5.0, "BANK DETAILS", align="C", ln=True)
+    pdf.cell(usable_w, 4.8, "BANK DETAILS", align="C", ln=True)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 5.0, letter_subtitle, align="C", ln=True)
+    pdf.cell(usable_w, 4.8, letter_subtitle, align="C", ln=True)
 
-    pdf.ln(2.0)
+    pdf.ln(1.5)
     total_amount = sum([float(r.get("AMOUNT", 0.0) or 0.0) for r in records_list])
     pdf.set_font("Helvetica", "B", 10.0)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 4.6, "Dear Sir,", ln=True)
+    pdf.cell(usable_w, 4.4, "Dear Sir,", ln=True)
     pdf.set_font("Helvetica", "", 10.0)
     pdf.set_x(left_m)
     body_txt = (
@@ -1758,8 +1758,8 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
         f"{COMPANY_CURRENT_AC} to following account as per the payment details given "
         f"ch.no. {cheque_no} Dated: {cheque_date}"
     )
-    pdf.multi_cell(usable_w, 4.6, body_txt)
-    pdf.ln(2.5)
+    pdf.multi_cell(usable_w, 4.4, body_txt)
+    pdf.ln(1.8)
 
     # Total width = 186 mm (13 + 52 + 23 + 39 + 27 + 32)
     col_widths = [13, 52, 23, 39, 27, 32]
