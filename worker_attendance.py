@@ -1729,8 +1729,8 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     usable_w = 210.0 - left_m - right_m  # 186 mm (18.6 cm)
     pdf.set_left_margin(left_m)
     pdf.set_right_margin(right_m)
-    pdf.set_y(62)  # 6.2 cm — leaves full 6.0 cm for top letterhead
-
+    pdf.set_y(72)  # Starts cleanly below the 7.0 cm letterhead banner
+    
     pdf.set_font("Helvetica", "B", 10.5)
     pdf.cell(120, 5.2, "To,", ln=False)
     pdf.cell(66, 5.2, f"Date: {cheque_date}", align="R", ln=True)
