@@ -260,12 +260,6 @@ def record_worker_rate_revision(load_fn, save_fn, wid, skill_cat, wage_type, new
 
 
 def resolve_effective_rate_for_month(wid, skill_cat, current_wtype, current_rate, period_end_ymd, rate_hist_df, wage_rates_df):
-    """
-    Resolves the exact rate applicable as of `period_end_ymd`:
-    1) Checks worker-specific `worker_rate_history` where Effective_From <= period_end_ymd.
-    2) Checks category-level `worker_rate_history` (`Worker_ID == 'CATEGORY_DEFAULT'`).
-    3) Falls back to `current_rate` on `worker_master`.
-    """
     eff_wtype = str(current_wtype or "DAILY_WAGE").upper()
     eff_rate = float(current_rate or 0.0)
     wid_s = str(wid).strip()
@@ -1495,12 +1489,6 @@ def compute_monthly_payroll_and_advances(
     stat_cfg=None, fuel_map=None, rate_hist_df=None, wage_rates_df=None,
     locked_snaps_all=None, use_frozen_for_target=True
 ):
-    """
-    Computes month-by-month payroll & carry-forward advances.
-    - Respects `worker_rate_history` W.E.F. (`Effective_From`) dates for every month.
-    - Uses frozen `payroll_locked_snapshots` for prior paid-locked months so carry-forward balances never shift.
-    - When `use_frozen_for_target=False`, recalculates `target_ym` live even if locked (used to compute Supplementary Arrear Balances).
-    """
     target_ym = f"{sel_year}-{month_num:02d}"
     fuel_lookup = fuel_map or {}
     snaps_by_period = locked_snaps_all or {}
@@ -1646,17 +1634,43 @@ def compute_monthly_payroll_and_advances(
                 per_day_fixed = wrate / float(working_days_in_month)
                 total_paid_days = min(float(working_days_in_month), max(punch_days + non_punch_days + paid_leave_days, f17_days))
                 fuel_allowance_earned = round(min(monthly_fuel_cap, (monthly_fuel_cap / float(working_days_in_month)) * total_paid_days), 0) if (monthly_fuel_cap > 0 and total_paid_days > 0) else 0.0
-                base_gross = round(per_day_fixed * total_paid_days, 0)
-                gross_total = base_gross + fuel_allowance_earned
-                pf_ded = 0.0
-                esic_ded = 0.0
-                if f17_net > base_gross and f17_net > 0:
+
+                # Agreed Fixed Salary is Total Gross (inclusive of PF & ESIC)
+                agreed_fixed_gross = round(min(wrate, per_day_fixed * total_paid_days), 0)
+
+                # Statutory daily rate for Form XVI / Punch gross calculation (before PF & ESIC)
+                stat_daily_r = 0.0
+                if wage_rates_df is not None and not wage_rates_df.empty and "Skill_Category" in wage_rates_df.columns:
+                    sk_match = wage_rates_df[wage_rates_df["Skill_Category"].astype(str).str.strip() == str(wskill).strip()]
+                    if not sk_match.empty:
+                        stat_daily_r = float(pd.to_numeric(sk_match.iloc[0].get("Total_Daily_Rate", 0.0), errors="coerce") or 0.0)
+
+                f16_days_basis = max(punch_days, f17_days)
+                if f16_days_basis > 0 and stat_daily_r > 0:
+                    punch_gross = round(f16_days_basis * stat_daily_r, 0)
+                    pf_ded, esic_ded = calculate_statutory_pf_esic(punch_gross, stat_cfg)
+                elif f17_net > 0:
+                    epf_pct_f = float((stat_cfg or {}).get("EPF_RATE_PCT", DEFAULT_EPF_RATE_PCT)) / 100.0
+                    esic_pct_f = float((stat_cfg or {}).get("ESIC_RATE_PCT", DEFAULT_ESIC_RATE_PCT)) / 100.0
+                    denom = max(0.5, 1.0 - epf_pct_f - esic_pct_f)
+                    punch_gross = round(f17_net / denom, 0)
+                    pf_ded, esic_ded = calculate_statutory_pf_esic(punch_gross, stat_cfg)
+                else:
+                    punch_gross = 0.0
+                    pf_ded, esic_ded = 0.0, 0.0
+
+                if punch_gross > agreed_fixed_gross and non_punch_days == 0 and paid_leave_days == 0:
                     is_f17_higher = True
-                adjustable_pool = max(0.0, gross_total - f17_net)
-                adv_deducted = min(total_adv_due, adjustable_pool)
+
+                # Remaining Top-Up Gross = Agreed Fixed Gross - Form XVI Gross (no PF/ESIC on top-up)
+                non_punch_topup_gross = max(0.0, agreed_fixed_gross - punch_gross) + fuel_allowance_earned
+                gross_total = punch_gross + non_punch_topup_gross
+
+                adv_deducted = min(total_adv_due, non_punch_topup_gross)
                 closing_adv = max(0.0, total_adv_due - adv_deducted)
-                non_punch_take_home = max(0.0, adjustable_pool - adv_deducted)
-                total_net_payable = f17_net + non_punch_take_home
+                non_punch_take_home = max(0.0, non_punch_topup_gross - adv_deducted)
+                effective_f17_bank = f17_net if f17_net > 0 else max(0.0, punch_gross - pf_ded - esic_ded)
+                total_net_payable = effective_f17_bank + non_punch_take_home
             else:
                 total_paid_days = punch_days + non_punch_days + paid_leave_days
                 effective_present_days = max(total_paid_days, f17_days)
@@ -1729,28 +1743,28 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     usable_w = 210.0 - left_m - right_m  # 186 mm
     pdf.set_left_margin(left_m)
     pdf.set_right_margin(right_m)
-    pdf.set_xy(left_m, 67.5)  # Clean start below letterhead (no overlap)
+    pdf.set_xy(left_m, 56.0)
 
     pdf.set_font("Helvetica", "B", 10.0)
-    pdf.cell(120, 4.6, "To,", ln=False)
-    pdf.cell(66, 4.6, f"Date: {cheque_date}", align="R", ln=True)
+    pdf.cell(120, 4.4, "To,", ln=False)
+    pdf.cell(66, 4.4, f"Date: {cheque_date}", align="R", ln=True)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 4.6, "The Branch Manager,", ln=True)
+    pdf.cell(usable_w, 4.4, "The Branch Manager,", ln=True)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 4.6, "Bank of India", ln=True)
+    pdf.cell(usable_w, 4.4, "Bank of India", ln=True)
 
-    pdf.ln(1.8)
+    pdf.ln(1.2)
     pdf.set_font("Helvetica", "BU", 10.5)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 5.0, "BANK DETAILS", align="C", ln=True)
+    pdf.cell(usable_w, 4.8, "BANK DETAILS", align="C", ln=True)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 5.0, letter_subtitle, align="C", ln=True)
+    pdf.cell(usable_w, 4.8, letter_subtitle, align="C", ln=True)
 
-    pdf.ln(2.0)
+    pdf.ln(1.5)
     total_amount = sum([float(r.get("AMOUNT", 0.0) or 0.0) for r in records_list])
     pdf.set_font("Helvetica", "B", 10.0)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 4.6, "Dear Sir,", ln=True)
+    pdf.cell(usable_w, 4.4, "Dear Sir,", ln=True)
     pdf.set_font("Helvetica", "", 10.0)
     pdf.set_x(left_m)
     body_txt = (
@@ -1758,10 +1772,9 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
         f"{COMPANY_CURRENT_AC} to following account as per the payment details given "
         f"ch.no. {cheque_no} Dated: {cheque_date}"
     )
-    pdf.multi_cell(usable_w, 4.6, body_txt)
-    pdf.ln(2.5)
+    pdf.multi_cell(usable_w, 4.4, body_txt)
+    pdf.ln(1.8)
 
-    # Total width = 186 mm (13 + 52 + 23 + 39 + 27 + 32)
     col_widths = [13, 52, 23, 39, 27, 32]
     headers = ["SL.NO", "NAME", "AMOUNT", "ACCOUNT NO", "IFSC CODE", "BANK & BRANCH"]
     row_h = 5.6
@@ -1808,7 +1821,6 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
         pdf.cell(col_widths[5], row_h, branch_up, border=1, align="L")
         pdf.ln()
 
-  # Keep TOTAL row + THANKING YOU + Signature block together cleanly
     if pdf.get_y() + 40 > 286:
         _draw_footer_bars()
         pdf.add_page()
@@ -1841,6 +1853,116 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     pdf.cell(68, 4.8, "Bank Sign & Stamp", align="C")
 
     _draw_footer_bars()
+    return bytes(pdf.output())
+
+
+def generate_atm_id_cards_pdf(workers_df, logo_fn, load_media_fn=None):
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=False)
+
+    card_w, card_h = 85.6, 54.0
+    margin_x, margin_y = 14.0, 14.0
+    gap_x, gap_y = 10.8, 16.0
+
+    records = workers_df.to_dict(orient="records")
+    for idx, emp in enumerate(records):
+        slot = idx % 8
+        if slot == 0:
+            pdf.add_page()
+
+        col, row = slot % 2, slot // 2
+        x0 = margin_x + col * (card_w + gap_x)
+        y0 = margin_y + row * (card_h + gap_y)
+
+        pdf.set_draw_color(100, 116, 139)
+        pdf.set_line_width(0.35)
+        pdf.rect(x0, y0, card_w, card_h, style="D")
+
+        pdf.set_fill_color(56, 163, 241)
+        pdf.rect(x0, y0, card_w, 12.5, style="F")
+        pdf.set_fill_color(244, 180, 0)
+        pdf.rect(x0, y0 + 12.5, card_w, 1.3, style="F")
+
+        card_logo = logo_fn()
+        if card_logo:
+            pdf.image(card_logo, x=x0 + 2.2, y=y0 + 1.8, w=12.8, h=8.8)
+
+        pdf.set_text_color(0, 0, 0)
+        pdf.set_font("Helvetica", "B", 10.5)
+        pdf.set_xy(x0 + 16.5, y0 + 1.8)
+        pdf.cell(66, 4.5, "M/s INDU SAO", ln=True)
+        pdf.set_font("Helvetica", "B", 6.2)
+        pdf.set_x(x0 + 16.5)
+        pdf.cell(66, 3.5, "TATA STEEL WEST BOKARO | VENDOR CODE: ID47")
+
+        wid = str(emp.get("Worker_ID", ""))
+        pdf.set_fill_color(15, 23, 42)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Courier", "B", 8.5)
+        pdf.set_xy(x0 + 57.5, y0 + 16.0)
+        pdf.cell(25.0, 5.5, wid, align="C", fill=True)
+
+        pdf.set_draw_color(148, 163, 184)
+        pdf.set_fill_color(248, 250, 252)
+        pdf.rect(x0 + 3.5, y0 + 16.0, 19.0, 23.0, style="DF")
+
+        photo_b64 = resolve_worker_photo_b64(emp, load_media_fn)
+        photo_drawn = False
+        if photo_b64 and len(photo_b64) > 50:
+            try:
+                img_stream = io.BytesIO(base64.b64decode(photo_b64))
+                pdf.image(img_stream, x=x0 + 3.7, y=y0 + 16.2, w=18.6, h=22.6)
+                photo_drawn = True
+            except Exception:
+                photo_drawn = False
+
+        if not photo_drawn:
+            pdf.set_text_color(100, 116, 139)
+            pdf.set_font("Helvetica", "", 6)
+            pdf.set_xy(x0 + 3.5, y0 + 25.5)
+            pdf.cell(19.0, 3.5, "PHOTO", align="C")
+
+        wname = str(emp.get("Full_Name", "")).upper()[:24]
+        wfather = str(emp.get("Father_Husband_Name", "")).strip().upper()[:22]
+        wrole = str(emp.get("Designation", ""))[:26]
+        wdiv = str(emp.get("Division", ""))
+        wphone = str(emp.get("Contact_No", "")) or "N/A"
+        wref = str(emp.get("Govt_ID_Ref", "")) or wid
+
+        pdf.set_text_color(15, 23, 42)
+        pdf.set_font("Helvetica", "B", 9.2)
+        pdf.set_xy(x0 + 24.5, y0 + 21.8)
+        pdf.cell(59, 4.2, wname)
+
+        pdf.set_font("Helvetica", "B", 7.0)
+        pdf.set_text_color(55, 48, 163)
+        pdf.set_xy(x0 + 24.5, y0 + 26.2)
+        pdf.cell(59, 3.6, wrole)
+
+        pdf.set_text_color(51, 65, 85)
+        pdf.set_font("Helvetica", "", 6.4)
+        pdf.set_xy(x0 + 24.5, y0 + 30.0)
+        if wfather:
+            pdf.cell(59, 3.3, f"S/o W/o: {wfather}")
+        else:
+            pdf.cell(59, 3.3, f"Dept: {wdiv}")
+        pdf.set_xy(x0 + 24.5, y0 + 33.5)
+        pdf.cell(59, 3.3, f"ID: {wref} | Mob: {wphone}")
+
+        pdf.set_fill_color(241, 245, 249)
+        pdf.rect(x0, y0 + 44.5, card_w, 9.5, style="F")
+        pdf.set_text_color(30, 41, 59)
+        pdf.set_font("Helvetica", "B", 6.2)
+        pdf.set_xy(x0 + 3.5, y0 + 46.2)
+        pdf.cell(46, 3.5, "ISO 45001:2018 Certified")
+        pdf.set_xy(x0 + 3.5, y0 + 49.5)
+        pdf.set_font("Helvetica", "", 5.8)
+        pdf.cell(46, 3.2, "Sondiha, Chainpur, Ramgarh (JH)")
+
+        pdf.set_font("Helvetica", "B", 6.3)
+        pdf.set_xy(x0 + 49.0, y0 + 49.0)
+        pdf.cell(35, 3.5, "Authorised Signatory", align="C")
+
     return bytes(pdf.output())
 
 
@@ -3931,13 +4053,11 @@ def render_attendance_module(
         f17_month_saved = tata_df[tata_df["Wages_Period"].apply(period_matches)].copy() if (not tata_df.empty and "Wages_Period" in tata_df.columns) else pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
         is_f17_saved = (not f17_month_saved.empty)
 
-        # Primary payroll results (uses Frozen Paid Snapshot if target_ym is Paid & Locked)
         payroll_results = compute_monthly_payroll_and_advances(
             w_master, muster_df, adv_df, tata_df, sel_year, month_num,
             stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, True
         )
 
-        # Compute Supplementary / Arrear Balance Sheet if target_ym is Paid & Locked and live recalculation differs
         arrear_records = []
         arrear_boi_batch, arrear_neft_batch = [], []
         if is_cur_month_locked and snaps_cache.get(target_ym):
@@ -4568,7 +4688,7 @@ def render_attendance_module(
                         continue
 
                     if pm["Wage_Type"] == "MONTHLY_FIXED":
-                        earned_net = float(pm.get("Gross_Wages", 0.0))
+                        earned_net = float(pm.get("Gross_Wages", 0.0)) - float(pm.get("PF_Deduction", 0.0)) - float(pm.get("ESIC_Deduction", 0.0))
                         earned_punch_gross = earned_net
                     else:
                         p_g = round(pm["Punch_Days"] * w_rate_m, 0)
@@ -4791,7 +4911,6 @@ def render_attendance_module(
                 with act_b2:
                     if not is_cur_month_locked and is_admin:
                         if st.button(f"🔒 Mark {wage_period_str} as PAID & LOCK (Freeze Snapshot)", type="primary", use_container_width=True, key=f"btn_lock_month_{target_ym}"):
-                            # 1. Freeze full-company payroll snapshot so future rate hikes never alter this paid month
                             all_company_payroll = compute_monthly_payroll_and_advances(
                                 w_master_full, muster_df, adv_df, tata_df, sel_year, month_num,
                                 stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, False
@@ -4841,7 +4960,6 @@ def render_attendance_module(
                             final_snaps_df = pd.concat([existing_snaps_df, pd.DataFrame(snap_rows_to_save)], ignore_index=True)
                             save_fn("payroll_locked_snapshots", final_snaps_df[PAYROLL_SNAPSHOT_COLS])
 
-                            # 2. Save month lock header
                             lock_df = load_fn("payroll_month_locks")
                             if lock_df.empty or "Wages_Period" not in lock_df.columns:
                                 lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
@@ -4869,7 +4987,6 @@ def render_attendance_module(
 
         # ---------------- TAB 3: SALARY SLIPS, BANK LETTERS & SUPPLEMENTARY ARREAR SHEET ----------------
         with tab_payouts:
-            # SUPPLEMENTARY / ARREAR BALANCE PAYMENT SHEET (ONLY WHEN LOCKED MONTH HAS BACK-DATED RATE/ATTENDANCE INCREASE)
             if arrear_records:
                 tot_arrear_due = sum([float(r["Arrear_Balance_Due"]) for r in arrear_records])
                 st.warning(
@@ -4896,7 +5013,7 @@ def render_attendance_module(
                     with ar_c1:
                         chq_no_arr = st.text_input("Cheque No (Arrear Payout)", value="238885", key=f"chq_arr_{target_ym}").strip()
                     with ar_c2:
-                        chq_dt_arr = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key=f"dt_arr_{target_ym}").strip()
+                        chq_dt_arr = st.date_input("Cheque Date", value=datetime.date.today(), format="DD.MM.YYYY", key=f"dt_arr_{target_ym}").strftime("%d.%m.%Y")
                     with ar_c3:
                         if FPDF_AVAILABLE:
                             st.download_button(
@@ -5000,7 +5117,7 @@ def render_attendance_module(
             with p_c1:
                 chq_no_17 = st.text_input("Cheque Number (Set 1 Wages)", value="238883", key="bank_chq_no_17").strip()
             with p_c2:
-                chq_date_17 = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key="bank_chq_dt_17").strip()
+                chq_date_17 = st.date_input("Cheque Date (Set 1 Wages)", value=datetime.date.today(), format="DD.MM.YYYY", key="bank_chq_dt_17").strftime("%d.%m.%Y")
 
             tot_f17_boi = sum([r["AMOUNT"] for r in f17_boi_batch])
             tot_f17_neft = sum([r["AMOUNT"] for r in f17_neft_batch])
@@ -5032,7 +5149,7 @@ def render_attendance_module(
                 with np_c1:
                     chq_no_np = st.text_input("Cheque Number (Internal Balance Payout)", value="238884", key="bank_chq_no_np").strip()
                 with np_c2:
-                    chq_date_np = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key="bank_chq_dt_np").strip()
+                    chq_date_np = st.date_input("Cheque Date (Internal Balance Payout)", value=datetime.date.today(), format="DD.MM.YYYY", key="bank_chq_dt_np").strftime("%d.%m.%Y")
 
                 tot_np_boi = sum([r["AMOUNT"] for r in np_boi_batch])
                 tot_np_neft = sum([r["AMOUNT"] for r in np_neft_batch])
