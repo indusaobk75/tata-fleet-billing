@@ -1726,39 +1726,39 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
 
     left_m = 12.0
     right_m = 12.0
-    usable_w = 210.0 - left_m - right_m  # 186 mm
+    usable_w = 210.0 - left_m - right_m  # 186 mm (18.6 cm)
     pdf.set_left_margin(left_m)
     pdf.set_right_margin(right_m)
-    pdf.set_y(54)
+    pdf.set_y(62)  # 6.2 cm — leaves full 6.0 cm for top letterhead
 
     pdf.set_font("Helvetica", "B", 10.5)
-    pdf.cell(120, 5.5, "To,", ln=False)
-    pdf.cell(66, 5.5, f"Date: {cheque_date}", align="R", ln=True)
-    pdf.cell(usable_w, 5.5, "The Branch Manager,", ln=True)
-    pdf.cell(usable_w, 5.5, "Bank of India", ln=True)
+    pdf.cell(120, 5.2, "To,", ln=False)
+    pdf.cell(66, 5.2, f"Date: {cheque_date}", align="R", ln=True)
+    pdf.cell(usable_w, 5.2, "The Branch Manager,", ln=True)
+    pdf.cell(usable_w, 5.2, "Bank of India", ln=True)
 
-    pdf.ln(3)
+    pdf.ln(2.5)
     pdf.set_font("Helvetica", "BU", 11)
-    pdf.cell(usable_w, 6, "BANK DETAILS", align="C", ln=True)
-    pdf.cell(usable_w, 6, letter_subtitle, align="C", ln=True)
+    pdf.cell(usable_w, 5.8, "BANK DETAILS", align="C", ln=True)
+    pdf.cell(usable_w, 5.8, letter_subtitle, align="C", ln=True)
 
-    pdf.ln(3.5)
+    pdf.ln(3.0)
     total_amount = sum([float(r.get("AMOUNT", 0.0) or 0.0) for r in records_list])
     pdf.set_font("Helvetica", "B", 10.5)
-    pdf.cell(usable_w, 5.5, "Dear Sir,", ln=True)
+    pdf.cell(usable_w, 5.2, "Dear Sir,", ln=True)
     pdf.set_font("Helvetica", "", 10.5)
     body_txt = (
         f"We request you to transfer Rs. {total_amount:,.0f}/- from our Current A/C No. "
         f"{COMPANY_CURRENT_AC} to following account as per the payment details given "
         f"ch.no. {cheque_no} Dated: {cheque_date}"
     )
-    pdf.multi_cell(usable_w, 5.5, body_txt)
-    pdf.ln(3.5)
+    pdf.multi_cell(usable_w, 5.2, body_txt)
+    pdf.ln(3.0)
 
     # Total width = 186 mm (13 + 52 + 23 + 39 + 27 + 32)
     col_widths = [13, 52, 23, 39, 27, 32]
     headers = ["SL.NO", "NAME", "AMOUNT", "ACCOUNT NO", "IFSC CODE", "BANK & BRANCH"]
-    row_h = 7.6
+    row_h = 6.3
 
     def _draw_table_header():
         pdf.set_fill_color(241, 245, 249)
@@ -1766,7 +1766,7 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
         pdf.set_line_width(0.35)
         pdf.set_font("Helvetica", "B", 9.0)
         for w, h in zip(col_widths, headers):
-            pdf.cell(w, 8.0, h, border=1, align="C", fill=True)
+            pdf.cell(w, 7.0, h, border=1, align="C", fill=True)
         pdf.ln()
 
     def _draw_footer_bars():
@@ -1778,7 +1778,7 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     _draw_table_header()
 
     for idx, r in enumerate(records_list, start=1):
-        if pdf.get_y() + row_h > 274:
+        if pdf.get_y() + row_h > 276:
             _draw_footer_bars()
             pdf.add_page()
             pdf.set_y(14)
@@ -1800,147 +1800,36 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
         pdf.cell(col_widths[5], row_h, branch_up, border=1, align="L")
         pdf.ln()
 
-    # Keep TOTAL row + THANKING YOU + Signature block together (never split across pages)
-    if pdf.get_y() + 46 > 282:
+    if pdf.get_y() + 34 > 286:
         _draw_footer_bars()
         pdf.add_page()
         pdf.set_y(18)
 
     pdf.set_fill_color(248, 250, 252)
     pdf.set_font("Helvetica", "B", 10.0)
-    pdf.cell(col_widths[0] + col_widths[1], 8.0, "TOTAL:", border=1, align="R", fill=True)
-    pdf.cell(col_widths[2], 8.0, f"{total_amount:.0f}", border=1, align="R", fill=True)
-    pdf.cell(col_widths[3] + col_widths[4] + col_widths[5], 8.0, "", border=1, fill=True)
-    pdf.ln(7)
+    pdf.cell(col_widths[0] + col_widths[1], 7.0, "TOTAL:", border=1, align="R", fill=True)
+    pdf.cell(col_widths[2], 7.0, f"{total_amount:.0f}", border=1, align="R", fill=True)
+    pdf.cell(col_widths[3] + col_widths[4] + col_widths[5], 7.0, "", border=1, fill=True)
+    pdf.ln(5.0)
 
-    pdf.set_font("Helvetica", "B", 10.5)
-    pdf.cell(usable_w, 5.5, "THANKING YOU", ln=True)
-    pdf.ln(4)
+    pdf.set_font("Helvetica", "B", 10.0)
+    pdf.cell(usable_w, 4.8, "THANKING YOU", ln=True)
+    pdf.ln(2.0)
 
     y_sign = pdf.get_y()
     pdf.set_xy(left_m, y_sign)
-    pdf.set_font("Helvetica", "B", 10.0)
-    pdf.cell(68, 5.5, "M/s INDU SAO", align="C")
-
-    pdf.set_xy(left_m, y_sign + 16)
     pdf.set_font("Helvetica", "B", 9.5)
-    pdf.cell(68, 5.5, "Proprietor", align="C")
+    pdf.cell(68, 4.8, "M/s INDU SAO", align="C")
 
-    pdf.set_xy(210.0 - right_m - 68, y_sign + 16)
+    pdf.set_xy(left_m, y_sign + 13.5)
     pdf.set_font("Helvetica", "B", 9.5)
-    pdf.cell(68, 5.5, "Bank Sign & Stamp", align="C")
+    pdf.cell(68, 4.8, "Proprietor", align="C")
+
+    pdf.set_xy(210.0 - right_m - 68, y_sign + 13.5)
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.cell(68, 4.8, "Bank Sign & Stamp", align="C")
 
     _draw_footer_bars()
-    return bytes(pdf.output())
-
-
-def generate_atm_id_cards_pdf(workers_df, logo_fn, load_media_fn=None):
-    pdf = FPDF(orientation="P", unit="mm", format="A4")
-    pdf.set_auto_page_break(auto=False)
-
-    card_w, card_h = 85.6, 54.0
-    margin_x, margin_y = 14.0, 14.0
-    gap_x, gap_y = 10.8, 16.0
-
-    records = workers_df.to_dict(orient="records")
-    for idx, emp in enumerate(records):
-        slot = idx % 8
-        if slot == 0:
-            pdf.add_page()
-
-        col, row = slot % 2, slot // 2
-        x0 = margin_x + col * (card_w + gap_x)
-        y0 = margin_y + row * (card_h + gap_y)
-
-        pdf.set_draw_color(100, 116, 139)
-        pdf.set_line_width(0.35)
-        pdf.rect(x0, y0, card_w, card_h, style="D")
-
-        pdf.set_fill_color(56, 163, 241)
-        pdf.rect(x0, y0, card_w, 12.5, style="F")
-        pdf.set_fill_color(244, 180, 0)
-        pdf.rect(x0, y0 + 12.5, card_w, 1.3, style="F")
-
-        card_logo = logo_fn()
-        if card_logo:
-            pdf.image(card_logo, x=x0 + 2.2, y=y0 + 1.8, w=12.8, h=8.8)
-
-        pdf.set_text_color(0, 0, 0)
-        pdf.set_font("Helvetica", "B", 10.5)
-        pdf.set_xy(x0 + 16.5, y0 + 1.8)
-        pdf.cell(66, 4.5, "M/s INDU SAO", ln=True)
-        pdf.set_font("Helvetica", "B", 6.2)
-        pdf.set_x(x0 + 16.5)
-        pdf.cell(66, 3.5, "TATA STEEL WEST BOKARO | VENDOR CODE: ID47")
-
-        wid = str(emp.get("Worker_ID", ""))
-        pdf.set_fill_color(15, 23, 42)
-        pdf.set_text_color(255, 255, 255)
-        pdf.set_font("Courier", "B", 8.5)
-        pdf.set_xy(x0 + 57.5, y0 + 16.0)
-        pdf.cell(25.0, 5.5, wid, align="C", fill=True)
-
-        pdf.set_draw_color(148, 163, 184)
-        pdf.set_fill_color(248, 250, 252)
-        pdf.rect(x0 + 3.5, y0 + 16.0, 19.0, 23.0, style="DF")
-
-        photo_b64 = resolve_worker_photo_b64(emp, load_media_fn)
-        photo_drawn = False
-        if photo_b64 and len(photo_b64) > 50:
-            try:
-                img_stream = io.BytesIO(base64.b64decode(photo_b64))
-                pdf.image(img_stream, x=x0 + 3.7, y=y0 + 16.2, w=18.6, h=22.6)
-                photo_drawn = True
-            except Exception:
-                photo_drawn = False
-
-        if not photo_drawn:
-            pdf.set_text_color(100, 116, 139)
-            pdf.set_font("Helvetica", "", 6)
-            pdf.set_xy(x0 + 3.5, y0 + 25.5)
-            pdf.cell(19.0, 3.5, "PHOTO", align="C")
-
-        wname = str(emp.get("Full_Name", "")).upper()[:24]
-        wfather = str(emp.get("Father_Husband_Name", "")).strip().upper()[:22]
-        wrole = str(emp.get("Designation", ""))[:26]
-        wdiv = str(emp.get("Division", ""))
-        wphone = str(emp.get("Contact_No", "")) or "N/A"
-        wref = str(emp.get("Govt_ID_Ref", "")) or wid
-
-        pdf.set_text_color(15, 23, 42)
-        pdf.set_font("Helvetica", "B", 9.2)
-        pdf.set_xy(x0 + 24.5, y0 + 21.8)
-        pdf.cell(59, 4.2, wname)
-
-        pdf.set_font("Helvetica", "B", 7.0)
-        pdf.set_text_color(55, 48, 163)
-        pdf.set_xy(x0 + 24.5, y0 + 26.2)
-        pdf.cell(59, 3.6, wrole)
-
-        pdf.set_text_color(51, 65, 85)
-        pdf.set_font("Helvetica", "", 6.4)
-        pdf.set_xy(x0 + 24.5, y0 + 30.0)
-        if wfather:
-            pdf.cell(59, 3.3, f"S/o W/o: {wfather}")
-        else:
-            pdf.cell(59, 3.3, f"Dept: {wdiv}")
-        pdf.set_xy(x0 + 24.5, y0 + 33.5)
-        pdf.cell(59, 3.3, f"ID: {wref} | Mob: {wphone}")
-
-        pdf.set_fill_color(241, 245, 249)
-        pdf.rect(x0, y0 + 44.5, card_w, 9.5, style="F")
-        pdf.set_text_color(30, 41, 59)
-        pdf.set_font("Helvetica", "B", 6.2)
-        pdf.set_xy(x0 + 3.5, y0 + 46.2)
-        pdf.cell(46, 3.5, "ISO 45001:2018 Certified")
-        pdf.set_xy(x0 + 3.5, y0 + 49.5)
-        pdf.set_font("Helvetica", "", 5.8)
-        pdf.cell(46, 3.2, "Sondiha, Chainpur, Ramgarh (JH)")
-
-        pdf.set_font("Helvetica", "B", 6.3)
-        pdf.set_xy(x0 + 49.0, y0 + 49.0)
-        pdf.cell(35, 3.5, "Authorised Signatory", align="C")
-
     return bytes(pdf.output())
 
 
