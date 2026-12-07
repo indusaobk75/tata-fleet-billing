@@ -1726,47 +1726,54 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
 
     left_m = 12.0
     right_m = 12.0
-    usable_w = 210.0 - left_m - right_m  # 186 mm (18.6 cm)
+    usable_w = 210.0 - left_m - right_m  # 186 mm
     pdf.set_left_margin(left_m)
     pdf.set_right_margin(right_m)
-    pdf.set_y(72)  # Starts cleanly below the 6.2 cm letterhead banner
-    
-    pdf.set_font("Helvetica", "B", 10.5)
-    pdf.cell(120, 5.2, "To,", ln=False)
-    pdf.cell(66, 5.2, f"Date: {cheque_date}", align="R", ln=True)
-    pdf.cell(usable_w, 5.2, "The Branch Manager,", ln=True)
-    pdf.cell(usable_w, 5.2, "Bank of India", ln=True)
+    pdf.set_xy(left_m, 64.0)  # Clean start below 6.0 cm letterhead
 
-    pdf.ln(2.5)
-    pdf.set_font("Helvetica", "BU", 11)
-    pdf.cell(usable_w, 5.8, "BANK DETAILS", align="C", ln=True)
-    pdf.cell(usable_w, 5.8, letter_subtitle, align="C", ln=True)
+    pdf.set_font("Helvetica", "B", 10.0)
+    pdf.cell(120, 4.8, "To,", ln=False)
+    pdf.cell(66, 4.8, f"Date: {cheque_date}", align="R", ln=True)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 4.8, "The Branch Manager,", ln=True)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 4.8, "Bank of India", ln=True)
 
-    pdf.ln(3.0)
+    pdf.ln(1.5)
+    pdf.set_font("Helvetica", "BU", 10.5)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.2, "BANK DETAILS", align="C", ln=True)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.2, letter_subtitle, align="C", ln=True)
+
+    pdf.ln(2.0)
     total_amount = sum([float(r.get("AMOUNT", 0.0) or 0.0) for r in records_list])
-    pdf.set_font("Helvetica", "B", 10.5)
-    pdf.cell(usable_w, 5.2, "Dear Sir,", ln=True)
-    pdf.set_font("Helvetica", "", 10.5)
+    pdf.set_font("Helvetica", "B", 10.0)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 4.8, "Dear Sir,", ln=True)
+    pdf.set_font("Helvetica", "", 10.0)
+    pdf.set_x(left_m)
     body_txt = (
         f"We request you to transfer Rs. {total_amount:,.0f}/- from our Current A/C No. "
         f"{COMPANY_CURRENT_AC} to following account as per the payment details given "
         f"ch.no. {cheque_no} Dated: {cheque_date}"
     )
-    pdf.multi_cell(usable_w, 5.2, body_txt)
-    pdf.ln(3.0)
+    pdf.multi_cell(usable_w, 4.8, body_txt)
+    pdf.ln(2.0)
 
     # Total width = 186 mm (13 + 52 + 23 + 39 + 27 + 32)
     col_widths = [13, 52, 23, 39, 27, 32]
     headers = ["SL.NO", "NAME", "AMOUNT", "ACCOUNT NO", "IFSC CODE", "BANK & BRANCH"]
-    row_h = 6.3
+    row_h = 5.8
 
     def _draw_table_header():
+        pdf.set_x(left_m)
         pdf.set_fill_color(241, 245, 249)
         pdf.set_draw_color(0, 0, 0)
         pdf.set_line_width(0.35)
         pdf.set_font("Helvetica", "B", 9.0)
         for w, h in zip(col_widths, headers):
-            pdf.cell(w, 7.0, h, border=1, align="C", fill=True)
+            pdf.cell(w, 6.5, h, border=1, align="C", fill=True)
         pdf.ln()
 
     def _draw_footer_bars():
@@ -1781,53 +1788,57 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
         if pdf.get_y() + row_h > 276:
             _draw_footer_bars()
             pdf.add_page()
-            pdf.set_y(14)
+            pdf.set_xy(left_m, 14)
             _draw_table_header()
 
+        pdf.set_x(left_m)
         amt_fmt = f"{float(r.get('AMOUNT', 0.0) or 0.0):.0f}"
         name_up = str(r.get("NAME", "")).strip().upper()[:26]
         branch_up = str(r.get("BANK & BRANCH DETAILS", "")).strip().upper()[:17]
 
-        pdf.set_font("Helvetica", "", 9.5)
+        pdf.set_font("Helvetica", "", 9.2)
         pdf.cell(col_widths[0], row_h, str(idx), border=1, align="C")
-        pdf.set_font("Helvetica", "B", 9.5)
+        pdf.set_font("Helvetica", "B", 9.2)
         pdf.cell(col_widths[1], row_h, name_up, border=1, align="L")
         pdf.cell(col_widths[2], row_h, amt_fmt, border=1, align="R")
-        pdf.set_font("Courier", "B", 9.5)
+        pdf.set_font("Courier", "B", 9.2)
         pdf.cell(col_widths[3], row_h, str(r.get("BENEFICIARY ACCOUNT NO", "")), border=1, align="C")
         pdf.cell(col_widths[4], row_h, str(r.get("IFSC CODE", "")), border=1, align="C")
         pdf.set_font("Helvetica", "", 8.5)
         pdf.cell(col_widths[5], row_h, branch_up, border=1, align="L")
         pdf.ln()
 
-    if pdf.get_y() + 34 > 286:
+    # Keep TOTAL row + THANKING YOU + Signature block together on the same page
+    if pdf.get_y() + 30 > 286:
         _draw_footer_bars()
         pdf.add_page()
-        pdf.set_y(18)
+        pdf.set_xy(left_m, 18)
 
+    pdf.set_x(left_m)
     pdf.set_fill_color(248, 250, 252)
-    pdf.set_font("Helvetica", "B", 10.0)
-    pdf.cell(col_widths[0] + col_widths[1], 7.0, "TOTAL:", border=1, align="R", fill=True)
-    pdf.cell(col_widths[2], 7.0, f"{total_amount:.0f}", border=1, align="R", fill=True)
-    pdf.cell(col_widths[3] + col_widths[4] + col_widths[5], 7.0, "", border=1, fill=True)
-    pdf.ln(5.0)
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.cell(col_widths[0] + col_widths[1], 6.5, "TOTAL:", border=1, align="R", fill=True)
+    pdf.cell(col_widths[2], 6.5, f"{total_amount:.0f}", border=1, align="R", fill=True)
+    pdf.cell(col_widths[3] + col_widths[4] + col_widths[5], 6.5, "", border=1, fill=True)
+    pdf.ln(3.5)
 
-    pdf.set_font("Helvetica", "B", 10.0)
-    pdf.cell(usable_w, 4.8, "THANKING YOU", ln=True)
-    pdf.ln(2.0)
+    pdf.set_font("Helvetica", "B", 9.5)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 4.5, "THANKING YOU", ln=True)
+    pdf.ln(1.5)
 
     y_sign = pdf.get_y()
     pdf.set_xy(left_m, y_sign)
     pdf.set_font("Helvetica", "B", 9.5)
-    pdf.cell(68, 4.8, "M/s INDU SAO", align="C")
+    pdf.cell(68, 4.5, "M/s INDU SAO", align="C")
 
-    pdf.set_xy(left_m, y_sign + 13.5)
+    pdf.set_xy(left_m, y_sign + 11.5)
     pdf.set_font("Helvetica", "B", 9.5)
-    pdf.cell(68, 4.8, "Proprietor", align="C")
+    pdf.cell(68, 4.5, "Proprietor", align="C")
 
-    pdf.set_xy(210.0 - right_m - 68, y_sign + 13.5)
+    pdf.set_xy(210.0 - right_m - 68, y_sign + 11.5)
     pdf.set_font("Helvetica", "B", 9.5)
-    pdf.cell(68, 4.8, "Bank Sign & Stamp", align="C")
+    pdf.cell(68, 4.5, "Bank Sign & Stamp", align="C")
 
     _draw_footer_bars()
     return bytes(pdf.output())
