@@ -96,6 +96,19 @@ PAYROLL_LOCK_COLS = [
     "Wages_Period", "Status", "Locked_By", "Locked_At", "Form_XVII_Total", "Net_Payout_Total", "Remarks"
 ]
 
+PAYROLL_SNAPSHOT_COLS = [
+    "Wages_Period", "Worker_ID", "Worker_Name", "Father_Husband_Name", "Division", "Designation",
+    "Skill_Category", "Wage_Type", "Base_Rate", "Punch_Days", "Non_Punch_Days", "Paid_Leave_Days",
+    "OT_Hours", "Form_XVII_Days", "Form_XVII_Net", "Fuel_Allowance", "Gross_Wages",
+    "PF_Deduction", "ESIC_Deduction", "Opening_Advance", "Month_New_Advance",
+    "Advance_Deducted", "Closing_Carry_Forward", "Non_Punch_Net_Pay", "Net_Payable",
+    "Bank_Account_No", "Bank_IFSC_Code", "Bank_Branch_Details", "Locked_At"
+]
+
+WORKER_RATE_HISTORY_COLS = [
+    "Worker_ID", "Skill_Category", "Wage_Type", "Base_Rate", "Effective_From", "Updated_By", "Remarks"
+]
+
 WORKER_MASTER_COLS = [
     "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "Division", "Designation",
     "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
@@ -219,6 +232,129 @@ def get_locked_periods_map(load_fn):
 def is_date_in_locked_month(date_str, lock_map):
     ym = _norm_payroll_ymd(date_str)[:7]
     return bool(ym and ym in (lock_map or {}))
+
+
+def record_worker_rate_revision(load_fn, save_fn, wid, skill_cat, wage_type, new_rate, effective_from, updated_by, remarks=""):
+    try:
+        hist_df = load_fn("worker_rate_history")
+        if hist_df is None or hist_df.empty or "Worker_ID" not in hist_df.columns:
+            hist_df = pd.DataFrame(columns=WORKER_RATE_HISTORY_COLS)
+        eff_norm = _norm_payroll_ymd(effective_from) or datetime.date.today().strftime("%Y-%m-%d")
+        wid_s = str(wid).strip()
+        hist_df = hist_df[
+            ~((hist_df["Worker_ID"].astype(str).str.strip() == wid_s) & (hist_df["Effective_From"].apply(_norm_payroll_ymd) == eff_norm))
+        ].copy()
+        new_row = {
+            "Worker_ID": wid_s,
+            "Skill_Category": str(skill_cat or "").strip(),
+            "Wage_Type": str(wage_type or "DAILY_WAGE").strip().upper(),
+            "Base_Rate": float(new_rate or 0.0),
+            "Effective_From": eff_norm,
+            "Updated_By": str(updated_by or "").strip(),
+            "Remarks": str(remarks or "").strip()
+        }
+        upd_hist = pd.concat([hist_df, pd.DataFrame([new_row])], ignore_index=True)
+        save_fn("worker_rate_history", upd_hist[WORKER_RATE_HISTORY_COLS])
+    except Exception:
+        pass
+
+
+def resolve_effective_rate_for_month(wid, skill_cat, current_wtype, current_rate, period_end_ymd, rate_hist_df, wage_rates_df):
+    """
+    Resolves the exact rate applicable as of `period_end_ymd`:
+    1) Checks worker-specific `worker_rate_history` where Effective_From <= period_end_ymd.
+    2) Checks category-level `worker_rate_history` (`Worker_ID == 'CATEGORY_DEFAULT'`).
+    3) Falls back to `current_rate` on `worker_master`.
+    """
+    eff_wtype = str(current_wtype or "DAILY_WAGE").upper()
+    eff_rate = float(current_rate or 0.0)
+    wid_s = str(wid).strip()
+    sk_s = str(skill_cat or "").strip()
+
+    if rate_hist_df is not None and not rate_hist_df.empty and "Effective_From" in rate_hist_df.columns:
+        h_df = rate_hist_df.copy()
+        h_df["_eff"] = h_df["Effective_From"].apply(_norm_payroll_ymd)
+        h_df = h_df[(h_df["_eff"] != "") & (h_df["_eff"] <= period_end_ymd)]
+        if not h_df.empty:
+            w_hits = h_df[h_df["Worker_ID"].astype(str).str.strip() == wid_s].sort_values(by="_eff")
+            if not w_hits.empty:
+                last_w = w_hits.iloc[-1]
+                r_val = float(pd.to_numeric(last_w.get("Base_Rate", 0.0), errors="coerce") or 0.0)
+                if r_val > 0:
+                    eff_rate = r_val
+                    wt_h = str(last_w.get("Wage_Type", "")).strip().upper()
+                    if wt_h in ["DAILY_WAGE", "MONTHLY_FIXED"]:
+                        eff_wtype = wt_h
+                    return eff_wtype, eff_rate
+
+            if eff_wtype == "DAILY_WAGE" and sk_s:
+                cat_hits = h_df[
+                    (h_df["Worker_ID"].astype(str).str.strip() == "CATEGORY_DEFAULT") &
+                    (h_df["Skill_Category"].astype(str).str.strip() == sk_s)
+                ].sort_values(by="_eff")
+                if not cat_hits.empty:
+                    last_c = cat_hits.iloc[-1]
+                    r_val = float(pd.to_numeric(last_c.get("Base_Rate", 0.0), errors="coerce") or 0.0)
+                    if r_val > 0:
+                        eff_rate = r_val
+                        return eff_wtype, eff_rate
+
+    return eff_wtype, eff_rate
+
+
+def load_locked_snapshots_for_period(load_fn, target_ym):
+    snap_map = {}
+    try:
+        df = load_fn("payroll_locked_snapshots")
+        if df is not None and not df.empty and "Wages_Period" in df.columns and "Worker_ID" in df.columns:
+            sub = df[df["Wages_Period"].astype(str).str.strip() == target_ym]
+            for _, r in sub.iterrows():
+                wid = str(r.get("Worker_ID", "")).strip()
+                if wid:
+                    snap_map[wid] = {
+                        "Wages_Period": target_ym,
+                        "Worker_ID": wid,
+                        "Worker_Name": str(r.get("Worker_Name", "")).strip(),
+                        "Father_Husband_Name": str(r.get("Father_Husband_Name", "")).strip(),
+                        "Division": str(r.get("Division", "")).strip(),
+                        "Designation": str(r.get("Designation", "")).strip(),
+                        "Skill_Category": str(r.get("Skill_Category", "")).strip(),
+                        "Wage_Type": str(r.get("Wage_Type", "DAILY_WAGE")).strip().upper(),
+                        "Base_Rate": float(pd.to_numeric(r.get("Base_Rate", 0.0), errors="coerce") or 0.0),
+                        "Punch_Days": float(pd.to_numeric(r.get("Punch_Days", 0.0), errors="coerce") or 0.0),
+                        "Non_Punch_Days": float(pd.to_numeric(r.get("Non_Punch_Days", 0.0), errors="coerce") or 0.0),
+                        "Paid_Leave_Days": float(pd.to_numeric(r.get("Paid_Leave_Days", 0.0), errors="coerce") or 0.0),
+                        "Total_Days": float(pd.to_numeric(r.get("Punch_Days", 0.0), errors="coerce") or 0.0)
+                            + float(pd.to_numeric(r.get("Non_Punch_Days", 0.0), errors="coerce") or 0.0)
+                            + float(pd.to_numeric(r.get("Paid_Leave_Days", 0.0), errors="coerce") or 0.0),
+                        "OT_Hours": float(pd.to_numeric(r.get("OT_Hours", 0.0), errors="coerce") or 0.0),
+                        "Form_XVII_Days": float(pd.to_numeric(r.get("Form_XVII_Days", 0.0), errors="coerce") or 0.0),
+                        "Form_XVII_Net": float(pd.to_numeric(r.get("Form_XVII_Net", 0.0), errors="coerce") or 0.0),
+                        "Fuel_Allowance": float(pd.to_numeric(r.get("Fuel_Allowance", 0.0), errors="coerce") or 0.0),
+                        "Gross_Wages": float(pd.to_numeric(r.get("Gross_Wages", 0.0), errors="coerce") or 0.0),
+                        "PF_Deduction": float(pd.to_numeric(r.get("PF_Deduction", 0.0), errors="coerce") or 0.0),
+                        "ESIC_Deduction": float(pd.to_numeric(r.get("ESIC_Deduction", 0.0), errors="coerce") or 0.0),
+                        "Opening_Advance": float(pd.to_numeric(r.get("Opening_Advance", 0.0), errors="coerce") or 0.0),
+                        "Month_New_Advance": float(pd.to_numeric(r.get("Month_New_Advance", 0.0), errors="coerce") or 0.0),
+                        "Total_Advance_Due": float(pd.to_numeric(r.get("Opening_Advance", 0.0), errors="coerce") or 0.0)
+                            + float(pd.to_numeric(r.get("Month_New_Advance", 0.0), errors="coerce") or 0.0),
+                        "Advance_Deducted": float(pd.to_numeric(r.get("Advance_Deducted", 0.0), errors="coerce") or 0.0),
+                        "Closing_Carry_Forward": float(pd.to_numeric(r.get("Closing_Carry_Forward", 0.0), errors="coerce") or 0.0),
+                        "Non_Punch_Net_Pay": float(pd.to_numeric(r.get("Non_Punch_Net_Pay", 0.0), errors="coerce") or 0.0),
+                        "Net_Payable": float(pd.to_numeric(r.get("Net_Payable", 0.0), errors="coerce") or 0.0),
+                        "Bank_Account_No": str(r.get("Bank_Account_No", "")).strip(),
+                        "Bank_IFSC_Code": str(r.get("Bank_IFSC_Code", "")).strip().upper(),
+                        "Bank_Branch_Details": str(r.get("Bank_Branch_Details", "")).strip().upper(),
+                        "Status": "ACTIVE",
+                        "Is_F17_Higher": False,
+                        "Adv_Cash_UPI": 0.0,
+                        "Adv_PPE_Tools": 0.0,
+                        "Adv_Fuel": 0.0,
+                        "Adv_Theft_Loss": 0.0
+                    }
+    except Exception:
+        pass
+    return snap_map
 
 
 def auto_map_excel_columns(df):
@@ -1326,7 +1462,7 @@ def parse_tata_form_xvii_pdf(uploaded_pdf_file):
     return pd.DataFrame()
 
 
-# ----------------- PAYROLL & ADVANCE CARRY-FORWARD ENGINE (OPTION 1 PRO-RATA FUEL) -----------------
+# ----------------- PAYROLL, W.E.F. RATE HISTORY & FROZEN SNAPSHOT ENGINE -----------------
 def calculate_statutory_pf_esic(punch_wages_only, stat_cfg=None):
     if punch_wages_only <= 0:
         return 0.0, 0.0
@@ -1354,9 +1490,20 @@ def classify_advance_category(payment_mode, remarks):
     return "Cash/UPI"
 
 
-def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg=None, fuel_map=None):
+def compute_monthly_payroll_and_advances(
+    w_master, muster_df, adv_df, tata_df, sel_year, month_num,
+    stat_cfg=None, fuel_map=None, rate_hist_df=None, wage_rates_df=None,
+    locked_snaps_all=None, use_frozen_for_target=True
+):
+    """
+    Computes month-by-month payroll & carry-forward advances.
+    - Respects `worker_rate_history` W.E.F. (`Effective_From`) dates for every month.
+    - Uses frozen `payroll_locked_snapshots` for prior paid-locked months so carry-forward balances never shift.
+    - When `use_frozen_for_target=False`, recalculates `target_ym` live even if locked (used to compute Supplementary Arrear Balances).
+    """
     target_ym = f"{sel_year}-{month_num:02d}"
     fuel_lookup = fuel_map or {}
+    snaps_by_period = locked_snaps_all or {}
 
     m_clean = muster_df.copy() if (muster_df is not None and not muster_df.empty) else pd.DataFrame()
     if not m_clean.empty:
@@ -1385,6 +1532,9 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
         for d in m_clean["Date"].astype(str):
             if len(d) >= 7 and d[:7] <= target_ym:
                 all_periods.add(d[:7])
+    for sym in snaps_by_period.keys():
+        if sym <= target_ym:
+            all_periods.add(sym)
     sorted_periods = sorted(list(all_periods))
 
     carry_fwd_map = {}
@@ -1393,8 +1543,13 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
     for ym in sorted_periods:
         y_i = int(ym.split("-")[0])
         m_i = int(ym.split("-")[1])
+        last_d_i = calendar.monthrange(y_i, m_i)[1]
+        period_end_ymd = f"{y_i:04d}-{m_i:02d}-{last_d_i:02d}"
         m_abbr = calendar.month_name[m_i][:3].lower()
         y_short = str(y_i)[-2:]
+
+        period_snaps = snaps_by_period.get(ym, {})
+        has_frozen_snap = bool(period_snaps) and (ym != target_ym or use_frozen_for_target)
 
         def _p_match(v):
             s = str(v).strip().lower()
@@ -1406,13 +1561,26 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
 
         for _, w in w_master.iterrows():
             wid = str(w["Worker_ID"]).strip()
+
+            if has_frozen_snap and wid in period_snaps:
+                snap_rec = dict(period_snaps[wid])
+                snap_rec["Status"] = str(w.get("Status", "ACTIVE")).upper()
+                carry_fwd_map[wid] = float(snap_rec.get("Closing_Carry_Forward", 0.0))
+                if ym == target_ym:
+                    results_for_target[wid] = snap_rec
+                continue
+
             wname = str(w["Full_Name"])
             wfather = str(w.get("Father_Husband_Name", "")).strip()
             wdiv = str(w.get("Division", ""))
             wrole = str(w.get("Designation", ""))
             wskill = str(w.get("Skill_Category", ""))
-            wwtype = str(w.get("Wage_Type", "DAILY_WAGE")).upper()
-            wrate = float(pd.to_numeric(w.get("Base_Rate", 0.0), errors="coerce") or 0.0)
+            cur_wwtype = str(w.get("Wage_Type", "DAILY_WAGE")).upper()
+            cur_wrate = float(pd.to_numeric(w.get("Base_Rate", 0.0), errors="coerce") or 0.0)
+            wwtype, wrate = resolve_effective_rate_for_month(
+                wid, wskill, cur_wwtype, cur_wrate, period_end_ymd, rate_hist_df, wage_rates_df
+            )
+
             w_wo = normalize_week_off(w.get("Week_Off_Day", "Sunday"))
             b_acc = str(w.get("Bank_Account_No", "")).strip()
             b_ifsc = str(w.get("Bank_IFSC_Code", "")).strip().upper()
@@ -1549,6 +1717,8 @@ def compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, s
 
 # ----------------- PDF GENERATORS (BANK LETTER, 8-UP ID CARDS, BRIEF 3-UP SALARY SLIPS) -----------------
 def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no, cheque_date, letterhead_fn, letter_subtitle="SUB: Transfer of payment from our account to below A/C"):
+    records_list = sorted(records_list, key=lambda x: str(x.get("NAME", "")).strip().upper())
+
     pdf = FPDF(orientation="P", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=18)
     pdf.add_page()
@@ -1569,7 +1739,6 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     pdf.cell(170, 5.5, "BANK DETAILS", align="C", ln=True)
     pdf.cell(170, 5.5, letter_subtitle, align="C", ln=True)
 
-    records_list = sorted(records_list, key=lambda x: str(x.get("NAME", "")).strip().upper())
     pdf.ln(4)
     total_amount = sum([float(r.get("AMOUNT", 0.0) or 0.0) for r in records_list])
     pdf.set_font("Helvetica", "B", 9.5)
@@ -1750,7 +1919,7 @@ def generate_atm_id_cards_pdf(workers_df, logo_fn, load_media_fn=None):
     return bytes(pdf.output())
 
 
-def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, stat_cfg=None):
+def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, stat_cfg=None, is_supplementary=False):
     pdf = FPDF(orientation="P", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=False)
 
@@ -1792,9 +1961,10 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
 
         pdf.set_fill_color(15, 23, 42)
         pdf.set_text_color(255, 255, 255)
-        pdf.set_font("Helvetica", "B", 7.8)
-        pdf.set_xy(x0 + 132.0, y0 + 2.8)
-        pdf.cell(51.0, 6.8, f"PAY SLIP: {wage_period_label}", align="C", fill=True)
+        pdf.set_font("Helvetica", "B", 7.4 if is_supplementary else 7.8)
+        pdf.set_xy(x0 + 126.0 if is_supplementary else x0 + 132.0, y0 + 2.8)
+        badge_txt = f"ARREAR SLIP: {wage_period_label}" if is_supplementary else f"PAY SLIP: {wage_period_label}"
+        pdf.cell(57.0 if is_supplementary else 51.0, 6.8, badge_txt, align="C", fill=True)
 
         pdf.set_text_color(15, 23, 42)
         pdf.set_font("Helvetica", "B", 7.6)
@@ -1817,48 +1987,74 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
         pdf.set_line_width(0.25)
         pdf.set_font("Helvetica", "B", 6.8)
 
-        w_cols = [18, 20, 16, 26, 22, 22, 24, 38]
-        h_cols = ["Punch", "Non-Punch", "OT Hrs", "Gross", f"PF ({epf_pct_disp})", f"ESIC ({esic_pct_disp})", "Adv. Ded.", "NET PAYABLE"]
-        pdf.set_xy(x0, t_y)
-        for wc, hc in zip(w_cols, h_cols):
-            pdf.cell(wc, 6.2, hc, border=1, align="C", fill=True)
+        if is_supplementary:
+            w_cols = [20, 22, 28, 22, 22, 34, 38]
+            h_cols = ["Punch", "Non-Punch", "Revised Gross", f"PF ({epf_pct_disp})", f"ESIC ({esic_pct_disp})", "Already Paid", "ARREAR PAYABLE"]
+            pdf.set_xy(x0, t_y)
+            for wc, hc in zip(w_cols, h_cols):
+                pdf.cell(wc, 6.2, hc, border=1, align="C", fill=True)
 
-        pdf.set_xy(x0, t_y + 6.2)
-        pdf.set_font("Helvetica", "", 7.4)
-        pdf.cell(w_cols[0], 7.2, f"{s['Punch_Days']:.1f} d", border=1, align="C")
-        pdf.cell(w_cols[1], 7.2, f"{s['Non_Punch_Days']:.1f} d", border=1, align="C")
-        pdf.cell(w_cols[2], 7.2, f"{s['OT_Hours']:.1f} h", border=1, align="C")
-        pdf.set_font("Helvetica", "B", 7.5)
-        pdf.cell(w_cols[3], 7.2, f"Rs.{s['Gross_Wages']:,.0f}", border=1, align="R")
-        pdf.set_font("Helvetica", "", 7.4)
-        pdf.cell(w_cols[4], 7.2, f"Rs.{s['PF_Deduction']:,.0f}", border=1, align="R")
-        pdf.cell(w_cols[5], 7.2, f"Rs.{s['ESIC_Deduction']:,.0f}", border=1, align="R")
-        pdf.cell(w_cols[6], 7.2, f"Rs.{s['Advance_Deducted']:,.0f}", border=1, align="R")
-        pdf.set_fill_color(236, 253, 245)
-        pdf.set_font("Helvetica", "B", 8.0)
-        pdf.cell(w_cols[7], 7.2, f"Rs.{s['Net_Payable']:,.0f}/-", border=1, align="R", fill=True)
+            pdf.set_xy(x0, t_y + 6.2)
+            pdf.set_font("Helvetica", "", 7.4)
+            pdf.cell(w_cols[0], 7.2, f"{s['Punch_Days']:.1f} d", border=1, align="C")
+            pdf.cell(w_cols[1], 7.2, f"{s['Non_Punch_Days']:.1f} d", border=1, align="C")
+            pdf.set_font("Helvetica", "B", 7.5)
+            pdf.cell(w_cols[2], 7.2, f"Rs.{s['Gross_Wages']:,.0f}", border=1, align="R")
+            pdf.set_font("Helvetica", "", 7.4)
+            pdf.cell(w_cols[3], 7.2, f"Rs.{s['PF_Deduction']:,.0f}", border=1, align="R")
+            pdf.cell(w_cols[4], 7.2, f"Rs.{s['ESIC_Deduction']:,.0f}", border=1, align="R")
+            pdf.cell(w_cols[5], 7.2, f"Rs.{s.get('Already_Paid_Net', 0.0):,.0f}", border=1, align="R")
+            pdf.set_fill_color(236, 253, 245)
+            pdf.set_font("Helvetica", "B", 8.0)
+            pdf.cell(w_cols[6], 7.2, f"Rs.{s.get('Arrear_Balance_Due', 0.0):,.0f}/-", border=1, align="R", fill=True)
 
-        adv_parts = []
-        if float(s.get("Fuel_Allowance", 0)) > 0:
-            adv_parts.append(f"Fuel Allw (Pro-Rata): Rs.{s['Fuel_Allowance']:,.0f}")
-        if float(s.get("Opening_Advance", 0)) > 0:
-            adv_parts.append(f"Prev. Bal: Rs.{s['Opening_Advance']:,.0f}")
-        if float(s.get("Adv_Cash_UPI", 0)) > 0:
-            adv_parts.append(f"Cash/UPI: Rs.{s['Adv_Cash_UPI']:,.0f}")
-        if float(s.get("Adv_PPE_Tools", 0)) > 0:
-            adv_parts.append(f"PPE/Tools: Rs.{s['Adv_PPE_Tools']:,.0f}")
-        if float(s.get("Adv_Fuel", 0)) > 0:
-            adv_parts.append(f"Fuel Adv: Rs.{s['Adv_Fuel']:,.0f}")
-        if float(s.get("Adv_Theft_Loss", 0)) > 0:
-            adv_parts.append(f"Theft/Loss: Rs.{s['Adv_Theft_Loss']:,.0f}")
-        if float(s.get("Closing_Carry_Forward", 0)) > 0:
-            adv_parts.append(f"Bal. Next Month: Rs.{s['Closing_Carry_Forward']:,.0f}")
-
-        if adv_parts:
             pdf.set_font("Helvetica", "B", 6.8)
             pdf.set_text_color(30, 41, 59)
             pdf.set_xy(x0 + 3.0, y0 + 40.5)
-            pdf.cell(180, 4.0, "Breakup: " + "  |  ".join(adv_parts))
+            pdf.cell(180, 4.0, f"Reason: {s.get('Arrear_Reason', 'Retroactive Rate / Attendance Adjustment')}")
+        else:
+            w_cols = [18, 20, 16, 26, 22, 22, 24, 38]
+            h_cols = ["Punch", "Non-Punch", "OT Hrs", "Gross", f"PF ({epf_pct_disp})", f"ESIC ({esic_pct_disp})", "Adv. Ded.", "NET PAYABLE"]
+            pdf.set_xy(x0, t_y)
+            for wc, hc in zip(w_cols, h_cols):
+                pdf.cell(wc, 6.2, hc, border=1, align="C", fill=True)
+
+            pdf.set_xy(x0, t_y + 6.2)
+            pdf.set_font("Helvetica", "", 7.4)
+            pdf.cell(w_cols[0], 7.2, f"{s['Punch_Days']:.1f} d", border=1, align="C")
+            pdf.cell(w_cols[1], 7.2, f"{s['Non_Punch_Days']:.1f} d", border=1, align="C")
+            pdf.cell(w_cols[2], 7.2, f"{s['OT_Hours']:.1f} h", border=1, align="C")
+            pdf.set_font("Helvetica", "B", 7.5)
+            pdf.cell(w_cols[3], 7.2, f"Rs.{s['Gross_Wages']:,.0f}", border=1, align="R")
+            pdf.set_font("Helvetica", "", 7.4)
+            pdf.cell(w_cols[4], 7.2, f"Rs.{s['PF_Deduction']:,.0f}", border=1, align="R")
+            pdf.cell(w_cols[5], 7.2, f"Rs.{s['ESIC_Deduction']:,.0f}", border=1, align="R")
+            pdf.cell(w_cols[6], 7.2, f"Rs.{s['Advance_Deducted']:,.0f}", border=1, align="R")
+            pdf.set_fill_color(236, 253, 245)
+            pdf.set_font("Helvetica", "B", 8.0)
+            pdf.cell(w_cols[7], 7.2, f"Rs.{s['Net_Payable']:,.0f}/-", border=1, align="R", fill=True)
+
+            adv_parts = []
+            if float(s.get("Fuel_Allowance", 0)) > 0:
+                adv_parts.append(f"Fuel Allw (Pro-Rata): Rs.{s['Fuel_Allowance']:,.0f}")
+            if float(s.get("Opening_Advance", 0)) > 0:
+                adv_parts.append(f"Prev. Bal: Rs.{s['Opening_Advance']:,.0f}")
+            if float(s.get("Adv_Cash_UPI", 0)) > 0:
+                adv_parts.append(f"Cash/UPI: Rs.{s['Adv_Cash_UPI']:,.0f}")
+            if float(s.get("Adv_PPE_Tools", 0)) > 0:
+                adv_parts.append(f"PPE/Tools: Rs.{s['Adv_PPE_Tools']:,.0f}")
+            if float(s.get("Adv_Fuel", 0)) > 0:
+                adv_parts.append(f"Fuel Adv: Rs.{s['Adv_Fuel']:,.0f}")
+            if float(s.get("Adv_Theft_Loss", 0)) > 0:
+                adv_parts.append(f"Theft/Loss: Rs.{s['Adv_Theft_Loss']:,.0f}")
+            if float(s.get("Closing_Carry_Forward", 0)) > 0:
+                adv_parts.append(f"Bal. Next Month: Rs.{s['Closing_Carry_Forward']:,.0f}")
+
+            if adv_parts:
+                pdf.set_font("Helvetica", "B", 6.8)
+                pdf.set_text_color(30, 41, 59)
+                pdf.set_xy(x0 + 3.0, y0 + 40.5)
+                pdf.cell(180, 4.0, "Breakup: " + "  |  ".join(adv_parts))
 
         pdf.set_text_color(15, 23, 42)
         pdf.set_font("Helvetica", "B", 7.6)
@@ -2010,6 +2206,7 @@ def render_attendance_module(
                                 else:
                                     photo_flag = b64_photo
 
+                            today_s = datetime.date.today().strftime("%Y-%m-%d")
                             new_row = {
                                 "Worker_ID": fresh_wid, "Full_Name": w_name,
                                 "Father_Husband_Name": w_father, "Govt_ID_Ref": cleaned_fields["Govt_ID_Ref"],
@@ -2018,11 +2215,12 @@ def render_attendance_module(
                                 "Contact_No": cleaned_fields["Contact_No"], "Bank_Account_No": cleaned_fields["Bank_Account_No"],
                                 "Bank_IFSC_Code": cleaned_fields["Bank_IFSC_Code"],
                                 "Bank_Branch_Details": b_branch, "Status": w_status,
-                                "Created_Date": datetime.date.today().strftime("%Y-%m-%d"),
+                                "Created_Date": today_s,
                                 "Photo_Base64": photo_flag
                             }
                             updated_w_df = pd.concat([w_df, pd.DataFrame([new_row])], ignore_index=True)
                             if save_fn("worker_master", updated_w_df[WORKER_MASTER_COLS]):
+                                record_worker_rate_revision(load_fn, save_fn, fresh_wid, w_skill_cat, w_wage_type, w_rate, "2026-01-01", current_user, "Initial Enrolment Rate")
                                 st.success(f"Employee {w_name} ({fresh_wid}) enrolled in {final_div}!")
                                 st.rerun()
 
@@ -2036,7 +2234,7 @@ def render_attendance_module(
                     st.markdown("---")
                     st.markdown("###### Active Daily Wage Rates")
                     for _, rr in wage_rates_df.iterrows():
-                        st.caption(f"• **{rr['Skill_Category']}:** ₹{float(rr['Total_Daily_Rate']):,.0f}/day")
+                        st.caption(f"• **{rr['Skill_Category']}:** ₹{float(rr['Total_Daily_Rate']):,.0f}/day (W.E.F. {rr.get('Effective_From', '')})")
 
         else:
             with st.container(border=True):
@@ -2116,6 +2314,8 @@ def render_attendance_module(
                         with st.expander(f"🔍 View {len(error_rows)} Skipped / Error Rows Details", expanded=True):
                             st.dataframe(err_df_export[["Excel_Row", "Full_Name", "Error_Reason"]], use_container_width=True, hide_index=True)
 
+                    bulk_wef_date = st.date_input("W.E.F. Effective Date for Rate Changes", value=datetime.date.today().replace(day=1), key="bulk_wef_dt")
+
                     total_valid_actions = len(chosen_updates) + len(chosen_new_rows)
                     if total_valid_actions > 0:
                         btn_lbl = f"🚀 Commit {len(chosen_updates)} Updates & {len(chosen_new_rows)} New Employees"
@@ -2123,10 +2323,19 @@ def render_attendance_module(
                             btn_lbl += f" (Skip {len(error_rows)} Errors)"
                         if st.button(btn_lbl, type="primary", use_container_width=True, key=f"btn_commit_bulk_{st.session_state['bulk_uploader_nonce']}"):
                             latest_db_df = load_fn("worker_master").copy()
+                            wef_s = bulk_wef_date.strftime("%Y-%m-%d")
                             for u in chosen_updates:
                                 mask_u = latest_db_df["Worker_ID"].astype(str).str.strip().str.upper() == u["Worker_ID"].upper()
                                 upd_fields_no_id = {k: v for k, v in u["updated_dict"].items() if k != "Worker_ID"}
                                 latest_db_df = safe_update_df_rows(latest_db_df, mask_u, upd_fields_no_id)
+                                if "Base_Rate" in u["Changed_Fields"] or "Wage_Type" in u["Changed_Fields"]:
+                                    record_worker_rate_revision(
+                                        load_fn, save_fn, u["Worker_ID"],
+                                        upd_fields_no_id.get("Skill_Category", ""),
+                                        upd_fields_no_id.get("Wage_Type", "DAILY_WAGE"),
+                                        upd_fields_no_id.get("Base_Rate", 0.0),
+                                        wef_s, current_user, "Bulk Roster Rate Revision"
+                                    )
 
                             if chosen_new_rows:
                                 final_clean_new = []
@@ -2148,9 +2357,9 @@ def render_attendance_module(
                     elif not error_rows:
                         st.info("No changes or new employees selected to commit.")
 
-    # 2. STATUTORY WAGE RATES & EDITABLE EPF/ESIC CEILING MASTER
+    # 2. STATUTORY WAGE RATES (WITH W.E.F. EFFECTIVE DATE) & EDITABLE EPF/ESIC CEILING MASTER
     elif current_view == "⚖️ Statutory Wage Rates":
-        st.markdown("#### Statutory Minimum Wage & PF/ESIC Ceiling Master")
+        st.markdown("#### Statutory Minimum Wage (W.E.F.) & PF/ESIC Ceiling Master")
         wage_rates_df = get_active_wage_rates_df(load_fn)
         stat_cfg = get_active_statutory_config(load_fn)
         w_master = filter_workers_by_allowed_division(load_fn("worker_master"), allowed_division if is_div_restricted else "All Divisions")
@@ -2163,14 +2372,15 @@ def render_attendance_module(
             kpi_cols[idx].metric(f"{cat}", f"₹{cur_r:,.0f} / day", f"{cnt} Active Workers")
 
         with st.container(border=True):
-            st.markdown("###### 📋 Category-Wise Daily Minimum Wage Rates")
+            st.markdown("###### 📋 Category-Wise Daily Minimum Wage Rates (With Effect From — W.E.F.)")
+            st.caption("Set the **Effective_From (YYYY-MM-DD)** date for each category. Paid & Locked months prior to `Effective_From` remain untouched; back-dated revisions automatically generate an Arrear Balance Sheet.")
             edited_rates_df = st.data_editor(
                 wage_rates_df[WAGE_MASTER_COLS], use_container_width=True, hide_index=True, disabled=["Skill_Category"], key="wage_rate_editor"
             )
             b_col1, b_col2 = st.columns([1.4, 1.0])
             with b_col1:
-                if st.button("🚀 Save Rates & Update All Daily Wage Workers", type="primary", use_container_width=True):
-                    cleaned_rates, new_rate_map = [], {}
+                if st.button("🚀 Save Rates (W.E.F.) & Update Daily Wage Workers", type="primary", use_container_width=True):
+                    cleaned_rates, new_rate_map, new_eff_map = [], {}, {}
                     for _, r in edited_rates_df.iterrows():
                         cat = str(r["Skill_Category"])
                         b_pay = float(pd.to_numeric(r["Basic_Pay"], errors="coerce") or 0.0)
@@ -2181,12 +2391,15 @@ def render_attendance_module(
                             tot_pay = b_pay + vda_pay
                         elif tot_pay <= 0:
                             tot_pay = b_pay + vda_pay
+                        eff_s = _norm_payroll_ymd(r["Effective_From"]) or datetime.date.today().strftime("%Y-%m-%d")
                         new_rate_map[cat] = tot_pay
+                        new_eff_map[cat] = eff_s
                         cleaned_rates.append({
                             "Skill_Category": cat, "Basic_Pay": b_pay, "VDA_Allowance": vda_pay, "Total_Daily_Rate": tot_pay,
-                            "Effective_From": str(r["Effective_From"]).strip() or datetime.date.today().strftime("%Y-%m-%d"),
+                            "Effective_From": eff_s,
                             "Remarks": str(r["Remarks"]).strip()
                         })
+                        record_worker_rate_revision(load_fn, save_fn, "CATEGORY_DEFAULT", cat, "DAILY_WAGE", tot_pay, eff_s, current_user, f"Statutory Rate Revision ({cat})")
                     save_fn("wage_rate_master", pd.DataFrame(cleaned_rates)[WAGE_MASTER_COLS])
 
                     full_w_master = load_fn("worker_master")
@@ -2199,10 +2412,18 @@ def render_attendance_module(
                                 w_cat = normalize_skill_category(wr.get("Skill_Category", ""), wr.get("Designation", ""), wr.get("Base_Rate", 0), "DAILY_WAGE")
                                 full_w_master.at[idx, "Skill_Category"] = w_cat
                                 if w_cat in new_rate_map:
-                                    full_w_master.at[idx, "Base_Rate"] = float(new_rate_map[w_cat])
+                                    old_r_w = float(full_w_master.at[idx, "Base_Rate"])
+                                    new_r_w = float(new_rate_map[w_cat])
+                                    full_w_master.at[idx, "Base_Rate"] = new_r_w
+                                    if abs(old_r_w - new_r_w) > 0.01:
+                                        record_worker_rate_revision(
+                                            load_fn, save_fn, str(wr["Worker_ID"]).strip(),
+                                            w_cat, "DAILY_WAGE", new_r_w, new_eff_map[w_cat],
+                                            current_user, f"W.E.F. {new_eff_map[w_cat]} Rate Update"
+                                        )
                                     updated_count += 1
                         save_fn("worker_master", full_w_master[WORKER_MASTER_COLS])
-                    st.success(f"Updated rates for **{updated_count} Daily Wage Workers**!")
+                    st.success(f"Updated W.E.F. rates for **{updated_count} Daily Wage Workers**!")
                     st.rerun()
 
             with b_col2:
@@ -2253,7 +2474,7 @@ def render_attendance_module(
                         st.success(f"Saved! EPF Cap: ₹{new_epf_cap:,.0f} ({new_epf_pct:g}%) | ESIC Cap: ₹{new_esic_cap:,.0f} ({new_esic_pct:g}%).")
                         st.rerun()
 
-    # 3. EMPLOYEE MASTER REGISTER, DUPLICATE CLEANUP WORKBENCH & OPEN PROFILE
+    # 3. EMPLOYEE MASTER REGISTER, DUPLICATE CLEANUP WORKBENCH & OPEN PROFILE (WITH W.E.F. RATE DATE)
     elif current_view == "📋 Employee Master Register":
         w_table_full = load_fn("worker_master")
         w_table = filter_workers_by_allowed_division(w_table_full, allowed_division if is_div_restricted else "All Divisions")
@@ -2263,6 +2484,8 @@ def render_attendance_module(
         ppe_all = load_fn("ppe_issue_log")
         stat_cfg = get_active_statutory_config(load_fn)
         fuel_map = get_fuel_allowance_map(load_fn)
+        rate_hist_all = load_fn("worker_rate_history")
+        wage_rates_all = get_active_wage_rates_df(load_fn)
 
         if st.session_state.selected_worker_card_id:
             target_wid = st.session_state.selected_worker_card_id
@@ -2336,7 +2559,7 @@ def render_attendance_module(
                     st.markdown(f"**A/C No:** `{emp_acc or 'Not Linked'}`")
                     st.markdown(f"**IFSC:** `{emp_ifsc or 'N/A'}` ({emp_branch or 'Cash Disbursement'})")
 
-            with st.expander("✏️ Edit Employee Details / Shift Department or Delete Record", expanded=False):
+            with st.expander("✏️ Edit Employee Details / Rate Revision (W.E.F.) or Delete Record", expanded=False):
                 all_edit_divs = allowed_div_list if is_div_restricted else get_available_divisions(w_table_full)
                 if emp_div and emp_div not in all_edit_divs:
                     all_edit_divs.append(emp_div)
@@ -2358,6 +2581,7 @@ def render_attendance_module(
                         sk_opts = SKILL_CATEGORIES + ["Monthly Fixed"]
                         ed_skill = st.selectbox("Skill Category", sk_opts, index=sk_opts.index(emp_skill) if emp_skill in sk_opts else 0)
                         ed_rate = st.number_input("Agreed Base Rate (₹)", min_value=0.0, value=emp_rate, step=10.0)
+                        ed_rate_wef = st.date_input("Rate Effective From (W.E.F.)", value=datetime.date.today().replace(day=1))
 
                     eb_c1, eb_c2, eb_c3, eb_c4 = st.columns([1.2, 1.0, 1.2, 0.9])
                     with eb_c1:
@@ -2403,6 +2627,12 @@ def render_attendance_module(
                                 }
                             )
                             if save_fn("worker_master", w_table_full[WORKER_MASTER_COLS]):
+                                if abs(float(ed_rate) - emp_rate) > 0.01 or ed_wtype != emp_wage_type:
+                                    wef_str = ed_rate_wef.strftime("%Y-%m-%d")
+                                    record_worker_rate_revision(
+                                        load_fn, save_fn, target_wid, ed_skill, ed_wtype, float(ed_rate),
+                                        wef_str, current_user, f"Profile Rate Revision (Old ₹{emp_rate:,.0f} -> ₹{float(ed_rate):,.0f})"
+                                    )
                                 st.success("Profile updated!")
                                 st.rerun()
 
@@ -2426,7 +2656,11 @@ def render_attendance_module(
                                 st.rerun()
 
             today_dt = datetime.date.today()
-            cur_payroll_map = compute_monthly_payroll_and_advances(w_table_full, muster_all, adv_all, tata_all, today_dt.year, today_dt.month, stat_cfg, fuel_map)
+            snaps_cache = {ym_k: load_locked_snapshots_for_period(load_fn, ym_k) for ym_k in locked_periods_map.keys()}
+            cur_payroll_map = compute_monthly_payroll_and_advances(
+                w_table_full, muster_all, adv_all, tata_all, today_dt.year, today_dt.month,
+                stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, True
+            )
             emp_cf_bal = cur_payroll_map.get(target_wid, {}).get("Closing_Carry_Forward", 0.0)
 
             emp_muster = muster_all[muster_all["Worker_ID"].astype(str) == target_wid].copy() if not muster_all.empty else pd.DataFrame()
@@ -3553,6 +3787,9 @@ def render_attendance_module(
         tata_df = load_fn("tata_form_xvii")
         stat_cfg = get_active_statutory_config(load_fn)
         fuel_map = get_fuel_allowance_map(load_fn)
+        rate_hist_all = load_fn("worker_rate_history")
+        wage_rates_all = get_active_wage_rates_df(load_fn)
+        snaps_cache = {ym_k: load_locked_snapshots_for_period(load_fn, ym_k) for ym_k in locked_periods_map.keys()}
 
         active_w_df = w_master[w_master["Status"].astype(str).str.upper() == "ACTIVE"].copy() if not w_master.empty and "Worker_ID" in w_master.columns else pd.DataFrame()
         worker_options = {f"{r['Full_Name']} ({r['Worker_ID']})": (r['Worker_ID'], r['Full_Name'], r['Division']) for _, r in active_w_df.iterrows()} if not active_w_df.empty else {}
@@ -3702,7 +3939,10 @@ def render_attendance_module(
             with st.container(border=True):
                 st.markdown("###### 📊 Worker-Wise Advance & Recovery Balance (Carry-Forward Status)")
                 today_dt = datetime.date.today()
-                payroll_now = compute_monthly_payroll_and_advances(w_master, muster_df, adv_history, tata_df, today_dt.year, today_dt.month, stat_cfg, fuel_map)
+                payroll_now = compute_monthly_payroll_and_advances(
+                    w_master, muster_df, adv_history, tata_df, today_dt.year, today_dt.month,
+                    stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, True
+                )
                 bal_rows = [
                     {
                         "Worker ID": wid, "Name": p["Worker_Name"], "Opening Adv. (₹)": p["Opening_Advance"],
@@ -3722,7 +3962,7 @@ def render_attendance_module(
                 if not disp_adv.empty and "Txn_ID" in disp_adv.columns:
                     st.dataframe(disp_adv.iloc[::-1][["Date", "Worker_Name", "Amount", "Payment_Mode", "Supervisor", "Remarks"]].head(20), use_container_width=True, hide_index=True)
 
-    # 8. MONTHLY WAGES, FORM XVI + XVII SYNC, PAYROLL, SLIPS, BANK LETTERS & FUEL ALLOWANCE
+    # 8. MONTHLY WAGES, FORM XVI + XVII SYNC, FROZEN SNAPSHOT, SUPPLEMENTARY ARREAR SHEET & BANK LETTERS
     elif current_view == "Monthly Wages & Payout Summary":
         st.markdown("#### Monthly Wages, Biometric Sync & Payouts")
         w_master_full = load_fn("worker_master")
@@ -3733,6 +3973,8 @@ def render_attendance_module(
         tata_df = load_fn("tata_form_xvii")
         stat_cfg = get_active_statutory_config(load_fn)
         fuel_map = get_fuel_allowance_map(load_fn)
+        rate_hist_all = load_fn("worker_rate_history")
+        wage_rates_all = get_active_wage_rates_df(load_fn)
 
         epf_cap_disp = f"₹{float(stat_cfg['EPF_WAGE_CEILING']):,.0f}"
         epf_pct_disp = f"{float(stat_cfg['EPF_RATE_PCT']):g}%"
@@ -3752,6 +3994,7 @@ def render_attendance_module(
 
         is_cur_month_locked = (target_ym in locked_periods_map)
         lock_info = locked_periods_map.get(target_ym, {})
+        snaps_cache = {ym_k: load_locked_snapshots_for_period(load_fn, ym_k) for ym_k in locked_periods_map.keys()}
 
         def period_matches(val):
             s = str(val).strip().lower()
@@ -3763,7 +4006,60 @@ def render_attendance_module(
         f17_month_saved = tata_df[tata_df["Wages_Period"].apply(period_matches)].copy() if (not tata_df.empty and "Wages_Period" in tata_df.columns) else pd.DataFrame(columns=TATA_COMPLIANCE_COLS)
         is_f17_saved = (not f17_month_saved.empty)
 
-        payroll_results = compute_monthly_payroll_and_advances(w_master, muster_df, adv_df, tata_df, sel_year, month_num, stat_cfg, fuel_map)
+        # Primary payroll results (uses Frozen Paid Snapshot if target_ym is Paid & Locked)
+        payroll_results = compute_monthly_payroll_and_advances(
+            w_master, muster_df, adv_df, tata_df, sel_year, month_num,
+            stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, True
+        )
+
+        # Compute Supplementary / Arrear Balance Sheet if target_ym is Paid & Locked and live recalculation differs
+        arrear_records = []
+        arrear_boi_batch, arrear_neft_batch = [], []
+        if is_cur_month_locked and snaps_cache.get(target_ym):
+            live_recalc_results = compute_monthly_payroll_and_advances(
+                w_master, muster_df, adv_df, tata_df, sel_year, month_num,
+                stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, False
+            )
+            frozen_target_snaps = snaps_cache.get(target_ym, {})
+            for wid_a, live_p in live_recalc_results.items():
+                if wid_a not in frozen_target_snaps:
+                    continue
+                paid_snap = frozen_target_snaps[wid_a]
+                paid_net_v = float(paid_snap.get("Net_Payable", 0.0))
+                rev_net_v = float(live_p.get("Net_Payable", 0.0))
+                arrear_diff = round(rev_net_v - paid_net_v, 0)
+                if arrear_diff >= 1.0:
+                    reasons_arr = []
+                    if abs(float(live_p["Base_Rate"]) - float(paid_snap["Base_Rate"])) > 0.01:
+                        reasons_arr.append(f"Rate ₹{paid_snap['Base_Rate']:g} -> ₹{live_p['Base_Rate']:g}")
+                    if abs(float(live_p["Total_Days"]) - float(paid_snap["Total_Days"])) > 0.01:
+                        reasons_arr.append(f"Days {paid_snap['Total_Days']:g} -> {live_p['Total_Days']:g}")
+                    if abs(float(live_p["OT_Hours"]) - float(paid_snap["OT_Hours"])) > 0.01:
+                        reasons_arr.append(f"OT {paid_snap['OT_Hours']:g}h -> {live_p['OT_Hours']:g}h")
+                    if abs(float(live_p["Advance_Deducted"]) - float(paid_snap["Advance_Deducted"])) > 0.01:
+                        reasons_arr.append(f"Adv Ded ₹{paid_snap['Advance_Deducted']:g} -> ₹{live_p['Advance_Deducted']:g}")
+                    if not reasons_arr:
+                        reasons_arr.append("Retroactive Payroll Adjustment")
+
+                    arr_item = dict(live_p)
+                    arr_item["Already_Paid_Net"] = paid_net_v
+                    arr_item["Arrear_Balance_Due"] = arrear_diff
+                    arr_item["Arrear_Reason"] = ", ".join(reasons_arr)
+                    arrear_records.append(arr_item)
+
+                    if is_valid_bank_for_transfer(live_p["Bank_Account_No"], live_p["Bank_IFSC_Code"]):
+                        b_entry = {
+                            "NAME": live_p["Worker_Name"],
+                            "AMOUNT": arrear_diff,
+                            "BENEFICIARY ACCOUNT NO": live_p["Bank_Account_No"],
+                            "IFSC CODE": live_p["Bank_IFSC_Code"],
+                            "BANK & BRANCH DETAILS": live_p["Bank_Branch_Details"]
+                        }
+                        if live_p["Bank_IFSC_Code"].startswith("BKID"):
+                            arrear_boi_batch.append(b_entry)
+                        else:
+                            arrear_neft_batch.append(b_entry)
+
         recon_rows = []
         f17_boi_batch, f17_neft_batch = [], []
         np_boi_batch, np_neft_batch = [], []
@@ -3777,7 +4073,9 @@ def render_attendance_module(
             punch_days, f17_days, f17_net = p["Punch_Days"], p["Form_XVII_Days"], p["Form_XVII_Net"]
             np_net = p["Non_Punch_Net_Pay"]
 
-            if p["Is_F17_Higher"]:
+            if is_cur_month_locked and wid in snaps_cache.get(target_ym, {}):
+                status_badge = "🔒 Paid & Frozen"
+            elif p["Is_F17_Higher"]:
                 status_badge = "🔵 Form XVII Higher (Update Master Rate)"
             elif f17_days == punch_days and f17_days > 0:
                 status_badge = "🟢 Matched"
@@ -3851,13 +4149,13 @@ def render_attendance_module(
                         "IFSC": clean_excel_cell(p["Bank_IFSC_Code"]) or "Missing"
                     })
 
-        # CLEAN 4-TAB ORGANIZED WORKSPACE
         lock_tag_tab = " • 🔒 PAID" if is_cur_month_locked else ""
+        arrear_tag_tab = f" • 💰 {len(arrear_records)} Arrear" if arrear_records else ""
         sync_badge = f"XVI {'✅' if is_f16_uploaded_for_month else '⚠️'} | XVII {'✅' if is_f17_saved else '⚠️'}"
         tab_sync, tab_recon, tab_payouts, tab_fuel = st.tabs([
             f"📥 1. Form XVI & XVII Sync ({sync_badge})",
             f"📊 2. Payroll & Reconciliation ({len(recon_rows)}{lock_tag_tab})",
-            "🧾 3. Salary Slips & Bank Letters",
+            f"🧾 3. Salary Slips & Bank Letters{arrear_tag_tab}",
             f"⛽ 4. Fuel Allowance ({len(fuel_map)})"
         ])
 
@@ -4290,13 +4588,13 @@ def render_attendance_module(
                                         st.success(f"Committed {len(new_records)} records!")
                                         st.rerun()
 
-        # ---------------- TAB 2: PAYROLL, SELECTIVE EXCESS RESOLVER & MONTH LOCK ----------------
+        # ---------------- TAB 2: PAYROLL, SELECTIVE FULL-COST RESOLVER & FROZEN SNAPSHOT LOCK ----------------
         with tab_recon:
             if is_cur_month_locked:
                 st.error(
-                    f"🔒 **{wage_period_str} IS MARKED AS PAID & LOCKED** "
+                    f"🔒 **{wage_period_str} IS MARKED AS PAID & LOCKED (FROZEN SNAPSHOT ACTIVE)** "
                     f"(Locked by `{lock_info.get('Locked_By', 'Admin')}` on `{lock_info.get('Locked_At', '')}`). "
-                    f"All attendance, Form XVI/XVII imports, advances, and payouts for this month are frozen."
+                    f"Future rate changes will NOT alter this month's paid figures."
                 )
                 if is_admin:
                     with st.expander("🔓 Admin Emergency Unlock (Re-open Month for Corrections)", expanded=False):
@@ -4325,7 +4623,7 @@ def render_attendance_module(
 
                 st.dataframe(recon_df_view, use_container_width=True, hide_index=True)
 
-                # --- SELECTIVE MISMATCH & EXCESS RESOLVER (OPTION A: FULL COMPANY COST RECOVERY) ---
+                # --- SELECTIVE MISMATCH & FULL COMPANY COST RESOLVER ---
                 already_posted_excess_wids = set()
                 rem_tag_chk = f"Form XVII Compliance Excess ({wage_period_str})"
                 if adv_df is not None and not adv_df.empty and "Worker_ID" in adv_df.columns and "Remarks" in adv_df.columns:
@@ -4359,7 +4657,6 @@ def render_attendance_module(
                     day_gap = round(f17_d - tot_att_d, 1)
 
                     if net_excess > 2.0 or day_gap > 0:
-                        # Option A: Full Company Cost = Extra Gross + Employer PF (13%) + Employer ESIC (3.25%)
                         if pm["Wage_Type"] == "MONTHLY_FIXED":
                             extra_gross = net_excess
                             emp_pf_cost = 0.0
@@ -4369,12 +4666,10 @@ def render_attendance_module(
                             extra_gross = round(extra_days * w_rate_m, 0) if extra_days > 0 else net_excess
                             f17_punch_gross = round(f17_d * w_rate_m, 0)
 
-                            # Marginal Employer PF (13% = 12% EPF + 1% Admin) within EPF ceiling
                             pf_base_after = min(f17_punch_gross, epf_cap_cfg) if epf_cap_cfg > 0 else f17_punch_gross
                             pf_base_before = min(earned_punch_gross, epf_cap_cfg) if epf_cap_cfg > 0 else earned_punch_gross
                             emp_pf_cost = round(max(0.0, pf_base_after - pf_base_before) * 0.13, 0)
 
-                            # Marginal Employer ESIC (3.25%) if eligible within ESIC ceiling
                             esic_after = round(f17_punch_gross * 0.0325, 0) if (esic_cap_cfg <= 0 or f17_punch_gross <= esic_cap_cfg) else 0.0
                             esic_before = round(earned_punch_gross * 0.0325, 0) if (esic_cap_cfg <= 0 or earned_punch_gross <= esic_cap_cfg) else 0.0
                             emp_esic_cost = max(0.0, esic_after - esic_before)
@@ -4557,8 +4852,156 @@ def render_attendance_module(
                             else:
                                 st.info("No pending rows selected (rows already posted or set to Ignore).")
 
-        # ---------------- TAB 3: SALARY SLIPS & BANK LETTERS ----------------
+                st.markdown("---")
+                act_b1, act_b2 = st.columns([1.2, 1.4])
+                with act_b1:
+                    st.download_button(
+                        label=f"📥 Export {wage_period_str} Payroll Sheet (CSV)",
+                        data=recon_df_view.to_csv(index=False).encode("utf-8"),
+                        file_name=f"M_s_INDU_SAO_Payroll_{wage_period_str}.csv",
+                        mime="text/csv",
+                        type="secondary",
+                        use_container_width=True
+                    )
+                with act_b2:
+                    if not is_cur_month_locked and is_admin:
+                        if st.button(f"🔒 Mark {wage_period_str} as PAID & LOCK (Freeze Snapshot)", type="primary", use_container_width=True, key=f"btn_lock_month_{target_ym}"):
+                            # 1. Freeze full-company payroll snapshot so future rate hikes never alter this paid month
+                            all_company_payroll = compute_monthly_payroll_and_advances(
+                                w_master_full, muster_df, adv_df, tata_df, sel_year, month_num,
+                                stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, False
+                            )
+                            now_lock_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            snap_rows_to_save = []
+                            for s_wid, sp in all_company_payroll.items():
+                                if sp["Status"] != "ACTIVE" and sp["Total_Days"] == 0 and sp["Form_XVII_Net"] == 0 and sp["Closing_Carry_Forward"] == 0:
+                                    continue
+                                snap_rows_to_save.append({
+                                    "Wages_Period": target_ym,
+                                    "Worker_ID": s_wid,
+                                    "Worker_Name": sp["Worker_Name"],
+                                    "Father_Husband_Name": sp.get("Father_Husband_Name", ""),
+                                    "Division": sp["Division"],
+                                    "Designation": sp["Designation"],
+                                    "Skill_Category": sp["Skill_Category"],
+                                    "Wage_Type": sp["Wage_Type"],
+                                    "Base_Rate": float(sp["Base_Rate"]),
+                                    "Punch_Days": float(sp["Punch_Days"]),
+                                    "Non_Punch_Days": float(sp["Non_Punch_Days"]),
+                                    "Paid_Leave_Days": float(sp["Paid_Leave_Days"]),
+                                    "OT_Hours": float(sp["OT_Hours"]),
+                                    "Form_XVII_Days": float(sp["Form_XVII_Days"]),
+                                    "Form_XVII_Net": float(sp["Form_XVII_Net"]),
+                                    "Fuel_Allowance": float(sp.get("Fuel_Allowance", 0.0)),
+                                    "Gross_Wages": float(sp["Gross_Wages"]),
+                                    "PF_Deduction": float(sp["PF_Deduction"]),
+                                    "ESIC_Deduction": float(sp["ESIC_Deduction"]),
+                                    "Opening_Advance": float(sp["Opening_Advance"]),
+                                    "Month_New_Advance": float(sp["Month_New_Advance"]),
+                                    "Advance_Deducted": float(sp["Advance_Deducted"]),
+                                    "Closing_Carry_Forward": float(sp["Closing_Carry_Forward"]),
+                                    "Non_Punch_Net_Pay": float(sp["Non_Punch_Net_Pay"]),
+                                    "Net_Payable": float(sp["Net_Payable"]),
+                                    "Bank_Account_No": sp["Bank_Account_No"],
+                                    "Bank_IFSC_Code": sp["Bank_IFSC_Code"],
+                                    "Bank_Branch_Details": sp["Bank_Branch_Details"],
+                                    "Locked_At": now_lock_ts
+                                })
+
+                            existing_snaps_df = load_fn("payroll_locked_snapshots")
+                            if not existing_snaps_df.empty and "Wages_Period" in existing_snaps_df.columns:
+                                existing_snaps_df = existing_snaps_df[existing_snaps_df["Wages_Period"].astype(str).str.strip() != target_ym].copy()
+                            else:
+                                existing_snaps_df = pd.DataFrame(columns=PAYROLL_SNAPSHOT_COLS)
+                            final_snaps_df = pd.concat([existing_snaps_df, pd.DataFrame(snap_rows_to_save)], ignore_index=True)
+                            save_fn("payroll_locked_snapshots", final_snaps_df[PAYROLL_SNAPSHOT_COLS])
+
+                            # 2. Save month lock header
+                            lock_df = load_fn("payroll_month_locks")
+                            if lock_df.empty or "Wages_Period" not in lock_df.columns:
+                                lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
+                            else:
+                                lock_df = lock_df[lock_df["Wages_Period"].astype(str).str.strip() != target_ym].copy()
+
+                            f17_tot_v = float(recon_df_view["Form XVII Bank (₹)"].sum())
+                            np_tot_v = float(recon_df_view["Balance Top-Up / Non-Punch Net (₹)"].sum())
+                            new_lock_row = {
+                                "Wages_Period": target_ym,
+                                "Status": "PAID_LOCKED",
+                                "Locked_By": f"{user_display_name} ({current_user})",
+                                "Locked_At": now_lock_ts,
+                                "Form_XVII_Total": f17_tot_v,
+                                "Net_Payout_Total": f17_tot_v + np_tot_v,
+                                "Remarks": f"Marked Paid & Frozen Snapshot ({len(snap_rows_to_save)} workers) for {wage_period_str}"
+                            }
+                            upd_lock_df = pd.concat([lock_df, pd.DataFrame([new_lock_row])], ignore_index=True)
+                            if save_fn("payroll_month_locks", upd_lock_df[PAYROLL_LOCK_COLS]):
+                                log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_PAID_LOCKED", f"Frozen {len(snap_rows_to_save)} workers | F17=₹{f17_tot_v:,.0f}, TopUp=₹{np_tot_v:,.0f}")
+                                st.success(f"🔒 {wage_period_str} is now PAID & LOCKED with frozen snapshot!")
+                                st.rerun()
+            else:
+                st.info(f"No attendance or payroll data found for {wage_period_str}.")
+
+        # ---------------- TAB 3: SALARY SLIPS, BANK LETTERS & SUPPLEMENTARY ARREAR SHEET ----------------
         with tab_payouts:
+            # SUPPLEMENTARY / ARREAR BALANCE PAYMENT SHEET (ONLY WHEN LOCKED MONTH HAS BACK-DATED RATE/ATTENDANCE INCREASE)
+            if arrear_records:
+                tot_arrear_due = sum([float(r["Arrear_Balance_Due"]) for r in arrear_records])
+                st.warning(
+                    f"💰 **Supplementary / Arrear Balance Payment Sheet ({wage_period_str}):** "
+                    f"**{len(arrear_records)} employee(s)** have a positive balance payable of **₹{tot_arrear_due:,.0f}** "
+                    f"due to retroactive W.E.F. rate revision or post-lock adjustment."
+                )
+                with st.container(border=True):
+                    arr_view_df = pd.DataFrame([
+                        {
+                            "Worker ID": r["Worker_ID"],
+                            "Name": r["Worker_Name"],
+                            "Revised Rate (₹)": r["Base_Rate"],
+                            "Already Paid (₹)": r["Already_Paid_Net"],
+                            "Revised Net (₹)": r["Net_Payable"],
+                            "Balance / Arrear Due (₹)": r["Arrear_Balance_Due"],
+                            "Reason": r["Arrear_Reason"]
+                        }
+                        for r in arrear_records
+                    ])
+                    st.dataframe(arr_view_df, use_container_width=True, hide_index=True)
+
+                    ar_c1, ar_c2, ar_c3 = st.columns([1.1, 1.1, 1.1])
+                    with ar_c1:
+                        chq_no_arr = st.text_input("Cheque No (Arrear Payout)", value="238885", key=f"chq_arr_{target_ym}").strip()
+                    with ar_c2:
+                        chq_dt_arr = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key=f"dt_arr_{target_ym}").strip()
+                    with ar_c3:
+                        if FPDF_AVAILABLE:
+                            st.download_button(
+                                label=f"🧾 Download Arrear Slips PDF ({len(arrear_records)})",
+                                data=generate_compact_salary_slips_pdf(arrear_records, wage_period_str, logo_fn, stat_cfg, is_supplementary=True),
+                                file_name=f"M_s_INDU_SAO_Arrear_Slips_{wage_period_str}.pdf",
+                                mime="application/pdf", type="primary", use_container_width=True
+                            )
+
+                    ab_c1, ab_c2 = st.columns(2)
+                    with ab_c1:
+                        if arrear_boi_batch and FPDF_AVAILABLE:
+                            tot_aboi = sum([x["AMOUNT"] for x in arrear_boi_batch])
+                            st.download_button(
+                                label=f"📥 Download Arrear BOI Letter ({len(arrear_boi_batch)} Workers • ₹{tot_aboi:,.0f})",
+                                data=generate_bank_authority_letter_pdf("BOI", arrear_boi_batch, chq_no_arr, chq_dt_arr, letterhead_fn, f"SUB: Transfer of Supplementary / Arrear Wages ({wage_period_str}) to below A/C"),
+                                file_name=f"Arrear_Balance_BOI_Letter_{wage_period_str}.pdf",
+                                mime="application/pdf", type="primary", use_container_width=True
+                            )
+                    with ab_c2:
+                        if arrear_neft_batch and FPDF_AVAILABLE:
+                            tot_aneft = sum([x["AMOUNT"] for x in arrear_neft_batch])
+                            st.download_button(
+                                label=f"📥 Download Arrear NEFT Letter ({len(arrear_neft_batch)} Workers • ₹{tot_aneft:,.0f})",
+                                data=generate_bank_authority_letter_pdf("NEFT", arrear_neft_batch, chq_no_arr, chq_dt_arr, letterhead_fn, f"SUB: NEFT Transfer of Supplementary / Arrear Wages ({wage_period_str}) to below A/C"),
+                                file_name=f"Arrear_Balance_NEFT_Letter_{wage_period_str}.pdf",
+                                mime="application/pdf", type="primary", use_container_width=True
+                            )
+                st.markdown("---")
+
             with st.container(border=True):
                 st.markdown(f"###### 🧾 Worker Salary Slips (3 Slips per A4 Page • PF {epf_cap_disp} Cap @ {epf_pct_disp} & ESIC {esic_cap_disp} Cap @ {esic_pct_disp} on Punch Only)")
                 if salary_slip_records and FPDF_AVAILABLE:
@@ -4571,16 +5014,16 @@ def render_attendance_module(
                         filtered_slips = [r for r in salary_slip_records if r["Worker_ID"] in chosen_slip_wids]
                         st.download_button(
                             label=f"📥 Download Salary Slips PDF ({len(filtered_slips)} Slips)",
-                            data=generate_compact_salary_slips_pdf(filtered_slips, wage_period_str, logo_fn, stat_cfg),
+                            data=generate_compact_salary_slips_pdf(filtered_slips, wage_period_str, logo_fn, stat_cfg, is_supplementary=False),
                             file_name=f"M_s_INDU_SAO_Salary_Slips_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
                         )
 
-            st.markdown("###### 🏦 Bank Covering Letters — Set 1: Tata Steel Form XVII Compliance (Punch Payouts)")
+            st.markdown("###### 🏦 Bank Covering Letters — Set 1: Compliance Register Payouts (Alphabetical A–Z)")
 
             if f17_missing_bank_list:
                 tot_missing_17 = sum([x["Form_XVII_Net"] for x in f17_missing_bank_list])
                 st.error(
-                    f"🚨 **{len(f17_missing_bank_list)} Form XVII workers** (Total: **₹{tot_missing_17:,.0f}**) have missing/invalid Bank A/C or IFSC:"
+                    f"🚨 **{len(f17_missing_bank_list)} workers** (Total: **₹{tot_missing_17:,.0f}**) have missing/invalid Bank A/C or IFSC:"
                 )
                 with st.container(border=True):
                     miss_df = pd.DataFrame(f17_missing_bank_list)
@@ -4630,7 +5073,7 @@ def render_attendance_module(
 
             p_c1, p_c2 = st.columns(2)
             with p_c1:
-                chq_no_17 = st.text_input("Cheque Number (Form XVII Compliance)", value="238883", key="bank_chq_no_17").strip()
+                chq_no_17 = st.text_input("Cheque Number (Set 1 Wages)", value="238883", key="bank_chq_no_17").strip()
             with p_c2:
                 chq_date_17 = st.text_input("Cheque Date (DD.MM.YYYY)", value=datetime.date.today().strftime("%d.%m.%Y"), key="bank_chq_dt_17").strip()
 
@@ -4641,21 +5084,21 @@ def render_attendance_module(
             with dl_c1:
                 if f17_boi_batch and FPDF_AVAILABLE:
                     st.download_button(
-                        label=f"📥 Download Form XVII BOI Letter ({len(f17_boi_batch)} Workers • ₹{tot_f17_boi:,.0f})",
+                        label=f"📥 Download BOI Wages Letter ({len(f17_boi_batch)} Workers • ₹{tot_f17_boi:,.0f})",
                         data=generate_bank_authority_letter_pdf("BOI", f17_boi_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: Transfer of Wages ({wage_period_str}) to below A/C"),
-                        file_name=f"FormXVII_BOI_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
+                        file_name=f"BOI_Wages_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
                     )
             with dl_c2:
                 if f17_neft_batch and FPDF_AVAILABLE:
                     st.download_button(
-                        label=f"📥 Download Form XVII NEFT Letter ({len(f17_neft_batch)} Workers • ₹{tot_f17_neft:,.0f})",
+                        label=f"📥 Download NEFT Wages Letter ({len(f17_neft_batch)} Workers • ₹{tot_f17_neft:,.0f})",
                         data=generate_bank_authority_letter_pdf("NEFT", f17_neft_batch, chq_no_17, chq_date_17, letterhead_fn, f"SUB: NEFT Transfer of Wages ({wage_period_str}) to below A/C"),
-                        file_name=f"FormXVII_NEFT_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
+                        file_name=f"NEFT_Wages_Transfer_Letter_{wage_period_str}.pdf", mime="application/pdf", type="primary", use_container_width=True
                     )
 
             if np_boi_batch or np_neft_batch or np_missing_bank_list:
                 st.markdown("---")
-                st.markdown("###### 🏦 Bank Covering Letters — Set 2: Internal Non-Punch, Fixed, Fuel & Top-Up Payouts")
+                st.markdown("###### 🏦 Bank Covering Letters — Set 2: Internal Non-Punch, Fixed, Fuel & Top-Up Payouts (Alphabetical A–Z)")
                 if np_missing_bank_list:
                     st.warning(f"⚠️ **{len(np_missing_bank_list)} Non-Punch / Top-Up workers** have no valid Bank A/C linked and will be paid via **Cash**:")
                     st.dataframe(pd.DataFrame(np_missing_bank_list), use_container_width=True, hide_index=True)
@@ -4674,14 +5117,14 @@ def render_attendance_module(
                     if np_boi_batch and FPDF_AVAILABLE:
                         st.download_button(
                             label=f"📥 Download Non-Punch / Top-Up BOI Letter ({len(np_boi_batch)} Workers • ₹{tot_np_boi:,.0f})",
-                            data=generate_bank_authority_letter_pdf("BOI", np_boi_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: Transfer of Wages ({wage_period_str}) to below A/C"),
+                            data=generate_bank_authority_letter_pdf("BOI", np_boi_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: Transfer of Balance / Non-Punch Wages ({wage_period_str}) to below A/C"),
                             file_name=f"NonPunch_TopUp_BOI_Letter_{wage_period_str}.pdf", mime="application/pdf", type="secondary", use_container_width=True
                         )
                 with ndl_c2:
                     if np_neft_batch and FPDF_AVAILABLE:
                         st.download_button(
                             label=f"📥 Download Non-Punch / Top-Up NEFT Letter ({len(np_neft_batch)} Workers • ₹{tot_np_neft:,.0f})",
-                            data=generate_bank_authority_letter_pdf("NEFT", np_neft_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: NEFT Transfer of Wages ({wage_period_str}) to below A/C"),
+                            data=generate_bank_authority_letter_pdf("NEFT", np_neft_batch, chq_no_np, chq_date_np, letterhead_fn, f"SUB: NEFT Transfer of Balance / Non-Punch Wages ({wage_period_str}) to below A/C"),
                             file_name=f"NonPunch_TopUp_NEFT_Letter_{wage_period_str}.pdf", mime="application/pdf", type="secondary", use_container_width=True
                         )
 
