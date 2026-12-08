@@ -4031,7 +4031,7 @@ def render_attendance_module(
                 if not disp_adv.empty and "Txn_ID" in disp_adv.columns:
                     st.dataframe(disp_adv.iloc[::-1][["Date", "Worker_Name", "Amount", "Payment_Mode", "Supervisor", "Remarks"]].head(20), use_container_width=True, hide_index=True)
 
-    # 8. MONTHLY WAGES, FORM XVI + XVII SYNC, FROZEN SNAPSHOT, SUPPLEMENTARY ARREAR SHEET & BANK LETTERS
+   # 8. MONTHLY WAGES, FORM XVI + XVII SYNC, FROZEN SNAPSHOT, SUPPLEMENTARY ARREAR SHEET & BANK LETTERS
     elif current_view == "Monthly Wages & Payout Summary":
         st.markdown("#### Monthly Wages, Biometric Sync & Payouts")
         w_master_full = load_fn("worker_master")
@@ -4064,6 +4064,9 @@ def render_attendance_module(
         is_cur_month_locked = (target_ym in locked_periods_map)
         lock_info = locked_periods_map.get(target_ym, {})
         snaps_cache = {ym_k: load_locked_snapshots_for_period(load_fn, ym_k) for ym_k in locked_periods_map.keys()}
+        existing_period_snap = load_locked_snapshots_for_period(load_fn, target_ym)
+        if existing_period_snap and target_ym not in snaps_cache:
+            snaps_cache[target_ym] = existing_period_snap
 
         def period_matches(val):
             s = str(val).strip().lower()
@@ -4080,8 +4083,21 @@ def render_attendance_module(
             stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, True
         )
 
+        # Compute Arrears (Underpaid -> Arrear Sheet) & Overpayments (Overpaid -> Next Month Carry-Forward Advance)
         arrear_records = []
+        overpaid_records = []
         arrear_boi_batch, arrear_neft_batch = [], []
+
+        next_m_year = sel_year + 1 if month_num == 12 else sel_year
+        next_m_num = 1 if month_num == 12 else month_num + 1
+        next_m_first_dt = f"{next_m_year:04d}-{next_m_num:02d}-01"
+        overpay_rem_tag = f"Post-Lock Overpayment Recovery ({wage_period_str})"
+
+        already_posted_overpay_wids = set()
+        if adv_df is not None and not adv_df.empty and "Worker_ID" in adv_df.columns and "Remarks" in adv_df.columns:
+            op_hits = adv_df[adv_df["Remarks"].astype(str).str.strip() == overpay_rem_tag]
+            already_posted_overpay_wids = set(op_hits["Worker_ID"].astype(str).str.strip().tolist())
+
         if is_cur_month_locked and snaps_cache.get(target_ym):
             live_recalc_results = compute_monthly_payroll_and_advances(
                 w_master, muster_df, adv_df, tata_df, sel_year, month_num,
@@ -4094,30 +4110,32 @@ def render_attendance_module(
                 paid_snap = frozen_target_snaps[wid_a]
                 paid_net_v = float(paid_snap.get("Net_Payable", 0.0))
                 rev_net_v = float(live_p.get("Net_Payable", 0.0))
-                arrear_diff = round(rev_net_v - paid_net_v, 0)
-                if arrear_diff >= 1.0:
-                    reasons_arr = []
-                    if abs(float(live_p["Base_Rate"]) - float(paid_snap["Base_Rate"])) > 0.01:
-                        reasons_arr.append(f"Rate ₹{paid_snap['Base_Rate']:g} -> ₹{live_p['Base_Rate']:g}")
-                    if abs(float(live_p["Total_Days"]) - float(paid_snap["Total_Days"])) > 0.01:
-                        reasons_arr.append(f"Days {paid_snap['Total_Days']:g} -> {live_p['Total_Days']:g}")
-                    if abs(float(live_p["OT_Hours"]) - float(paid_snap["OT_Hours"])) > 0.01:
-                        reasons_arr.append(f"OT {paid_snap['OT_Hours']:g}h -> {live_p['OT_Hours']:g}h")
-                    if abs(float(live_p["Advance_Deducted"]) - float(paid_snap["Advance_Deducted"])) > 0.01:
-                        reasons_arr.append(f"Adv Ded ₹{paid_snap['Advance_Deducted']:g} -> ₹{live_p['Advance_Deducted']:g}")
-                    if not reasons_arr:
-                        reasons_arr.append("Retroactive Payroll Adjustment")
+                diff_v = round(rev_net_v - paid_net_v, 0)
 
+                reasons_adj = []
+                if abs(float(live_p["Base_Rate"]) - float(paid_snap["Base_Rate"])) > 0.01:
+                    reasons_adj.append(f"Rate ₹{paid_snap['Base_Rate']:g} -> ₹{live_p['Base_Rate']:g}")
+                if abs(float(live_p["Total_Days"]) - float(paid_snap["Total_Days"])) > 0.01:
+                    reasons_adj.append(f"Days {paid_snap['Total_Days']:g} -> {live_p['Total_Days']:g}")
+                if abs(float(live_p["OT_Hours"]) - float(paid_snap["OT_Hours"])) > 0.01:
+                    reasons_adj.append(f"OT {paid_snap['OT_Hours']:g}h -> {live_p['OT_Hours']:g}h")
+                if abs(float(live_p["Advance_Deducted"]) - float(paid_snap["Advance_Deducted"])) > 0.01:
+                    reasons_adj.append(f"Adv Ded ₹{paid_snap['Advance_Deducted']:g} -> ₹{live_p['Advance_Deducted']:g}")
+                if not reasons_adj:
+                    reasons_adj.append("Post-Lock Attendance / Rate Adjustment")
+                reason_str = ", ".join(reasons_adj)
+
+                if diff_v >= 1.0:
                     arr_item = dict(live_p)
                     arr_item["Already_Paid_Net"] = paid_net_v
-                    arr_item["Arrear_Balance_Due"] = arrear_diff
-                    arr_item["Arrear_Reason"] = ", ".join(reasons_arr)
+                    arr_item["Arrear_Balance_Due"] = diff_v
+                    arr_item["Arrear_Reason"] = reason_str
                     arrear_records.append(arr_item)
 
                     if is_valid_bank_for_transfer(live_p["Bank_Account_No"], live_p["Bank_IFSC_Code"]):
                         b_entry = {
                             "NAME": live_p["Worker_Name"],
-                            "AMOUNT": arrear_diff,
+                            "AMOUNT": diff_v,
                             "BENEFICIARY ACCOUNT NO": live_p["Bank_Account_No"],
                             "IFSC CODE": live_p["Bank_IFSC_Code"],
                             "BANK & BRANCH DETAILS": live_p["Bank_Branch_Details"]
@@ -4126,6 +4144,19 @@ def render_attendance_module(
                             arrear_boi_batch.append(b_entry)
                         else:
                             arrear_neft_batch.append(b_entry)
+
+                elif diff_v <= -1.0:
+                    overpay_amt = abs(diff_v)
+                    overpaid_records.append({
+                        "Worker_ID": wid_a,
+                        "Name": live_p["Worker_Name"],
+                        "Division": live_p["Division"],
+                        "Already_Paid (₹)": paid_net_v,
+                        "Revised_Net (₹)": rev_net_v,
+                        "Carry_Fwd_Advance (₹)": overpay_amt,
+                        "Reason": reason_str,
+                        "Status": "✅ Posted to Next Month" if wid_a in already_posted_overpay_wids else "⏳ Pending Post"
+                    })
 
         recon_rows = []
         f17_boi_batch, f17_neft_batch = [], []
@@ -4217,7 +4248,8 @@ def render_attendance_module(
                     })
 
         lock_tag_tab = " • 🔒 PAID" if is_cur_month_locked else ""
-        arrear_tag_tab = f" • 💰 {len(arrear_records)} Arrear" if arrear_records else ""
+        adj_cnt_tot = len(arrear_records) + len(overpaid_records)
+        arrear_tag_tab = f" • ⚖️ {adj_cnt_tot} Adj." if adj_cnt_tot > 0 else ""
         sync_badge = f"XVI {'✅' if is_f16_uploaded_for_month else '⚠️'} | XVII {'✅' if is_f17_saved else '⚠️'}"
         tab_sync, tab_recon, tab_payouts, tab_fuel = st.tabs([
             f"📥 1. Form XVI & XVII Sync ({sync_badge})",
@@ -4661,11 +4693,11 @@ def render_attendance_module(
                 st.error(
                     f"🔒 **{wage_period_str} IS MARKED AS PAID & LOCKED (FROZEN SNAPSHOT ACTIVE)** "
                     f"(Locked by `{lock_info.get('Locked_By', 'Admin')}` on `{lock_info.get('Locked_At', '')}`). "
-                    f"Future rate changes will NOT alter this month's paid figures."
+                    f"Original Paid Snapshot is preserved; any post-lock attendance/rate increases go to Arrears and decreases go to Next-Month Carry-Forward Advance."
                 )
                 if is_admin:
-                    with st.expander("🔓 Admin Emergency Unlock (Re-open Month for Corrections)", expanded=False):
-                        unlock_reason = st.text_input("Reason for Unlocking Month", placeholder="e.g. Statutory audit revision", key=f"unlock_rsn_{target_ym}").strip()
+                    with st.expander("🔓 Admin Emergency Unlock (Re-open Month to Edit Attendance)", expanded=False):
+                        unlock_reason = st.text_input("Reason for Unlocking Month", placeholder="e.g. Attendance correction for worker", key=f"unlock_rsn_{target_ym}").strip()
                         if st.button(f"🔓 Unlock {wage_period_str}", type="secondary", key=f"btn_unlock_{target_ym}"):
                             if not unlock_reason:
                                 st.error("Please enter a reason to unlock.")
@@ -4677,7 +4709,7 @@ def render_attendance_module(
                                     lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
                                 if save_fn("payroll_month_locks", lock_df[PAYROLL_LOCK_COLS]):
                                     log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_UNLOCKED", unlock_reason)
-                                    st.success(f"{wage_period_str} unlocked!")
+                                    st.success(f"{wage_period_str} unlocked! Edit attendance/rates now, then click 'Re-Lock Original Paid Snapshot' in Tab 2.")
                                     st.rerun()
 
             if recon_rows:
@@ -4870,10 +4902,6 @@ def render_attendance_module(
                                 if adv_cur_df.empty or "Txn_ID" not in adv_cur_df.columns:
                                     adv_cur_df = pd.DataFrame(columns=ADVANCE_LOG_COLS)
 
-                                next_m_year = sel_year + 1 if month_num == 12 else sel_year
-                                next_m_num = 1 if month_num == 12 else month_num + 1
-                                next_m_first_dt = f"{next_m_year:04d}-{next_m_num:02d}-01"
-
                                 w_lookup_all = {str(r["Worker_ID"]).strip(): r for _, r in w_master_full.iterrows()}
                                 base_ts = int(time.time())
                                 new_adv_rows = []
@@ -4913,14 +4941,14 @@ def render_attendance_module(
                             if att_synced_cnt > 0 or adv_posted_cnt > 0:
                                 st.session_state[f"mm_flash_msg_{target_ym}"] = (
                                     f"Done! Synced attendance for **{att_synced_cnt} worker(s)** and posted **₹{adv_posted_tot:,.0f}** "
-                                    f"full company cost across **{adv_posted_cnt} worker(s)** (dated `{next_m_first_dt if adv_posted_cnt > 0 else target_ym}`)."
+                                    f"full company cost across **{adv_posted_cnt} worker(s)** (dated `{next_m_first_dt}`)."
                                 )
                                 st.rerun()
                             else:
                                 st.info("No pending rows selected (rows already posted or set to Ignore).")
 
                 st.markdown("---")
-                act_b1, act_b2 = st.columns([1.2, 1.4])
+                act_b1, act_b2 = st.columns([1.1, 1.5])
                 with act_b1:
                     st.download_button(
                         label=f"📥 Export {wage_period_str} Payroll Sheet (CSV)",
@@ -4932,7 +4960,41 @@ def render_attendance_module(
                     )
                 with act_b2:
                     if not is_cur_month_locked and is_admin:
-                        if st.button(f"🔒 Mark {wage_period_str} as PAID & LOCK (Freeze Snapshot)", type="primary", use_container_width=True, key=f"btn_lock_month_{target_ym}"):
+                        has_prior_paid_snap = bool(existing_period_snap)
+                        if has_prior_paid_snap:
+                            st.info(f"ℹ️ **Original Paid Snapshot Found ({len(existing_period_snap)} workers):** Choose how to re-lock after your attendance/rate edits:")
+                            rl_c1, rl_c2 = st.columns(2)
+                            with rl_c1:
+                                if st.button(f"🔒 Re-Lock & Keep Original Paid Snapshot (Generate Arrear / Carry-Fwd)", type="primary", use_container_width=True, key=f"btn_relock_keep_{target_ym}"):
+                                    now_lock_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                    lock_df = load_fn("payroll_month_locks")
+                                    if lock_df.empty or "Wages_Period" not in lock_df.columns:
+                                        lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
+                                    else:
+                                        lock_df = lock_df[lock_df["Wages_Period"].astype(str).str.strip() != target_ym].copy()
+                                    f17_snap_tot = sum(float(v.get("Form_XVII_Net", 0.0)) for v in existing_period_snap.values())
+                                    net_snap_tot = sum(float(v.get("Net_Payable", 0.0)) for v in existing_period_snap.values())
+                                    new_lock_row = {
+                                        "Wages_Period": target_ym,
+                                        "Status": "PAID_LOCKED",
+                                        "Locked_By": f"{user_display_name} ({current_user})",
+                                        "Locked_At": now_lock_ts,
+                                        "Form_XVII_Total": f17_snap_tot,
+                                        "Net_Payout_Total": net_snap_tot,
+                                        "Remarks": f"Re-Locked Preserving Original Paid Snapshot ({len(existing_period_snap)} workers) for {wage_period_str}"
+                                    }
+                                    upd_lock_df = pd.concat([lock_df, pd.DataFrame([new_lock_row])], ignore_index=True)
+                                    if save_fn("payroll_month_locks", upd_lock_df[PAYROLL_LOCK_COLS]):
+                                        log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_RELOCKED_PRESERVE", f"Preserved original paid snapshot for {wage_period_str}")
+                                        st.success(f"🔒 Re-locked {wage_period_str} preserving original paid figures! Check Tab 3 for Arrears & Carry-Forward Advances.")
+                                        st.rerun()
+                            with rl_c2:
+                                btn_lock_label = f"🔄 Overwrite Snapshot & Lock {wage_period_str}"
+                                trigger_new_snap_lock = st.button(btn_lock_label, type="secondary", use_container_width=True, key=f"btn_lock_month_{target_ym}")
+                        else:
+                            trigger_new_snap_lock = st.button(f"🔒 Mark {wage_period_str} as PAID & LOCK (Freeze Snapshot)", type="primary", use_container_width=True, key=f"btn_lock_month_{target_ym}")
+
+                        if trigger_new_snap_lock:
                             all_company_payroll = compute_monthly_payroll_and_advances(
                                 w_master_full, muster_df, adv_df, tata_df, sel_year, month_num,
                                 stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, False
@@ -5007,14 +5069,14 @@ def render_attendance_module(
             else:
                 st.info(f"No attendance or payroll data found for {wage_period_str}.")
 
-        # ---------------- TAB 3: SALARY SLIPS, BANK LETTERS & SUPPLEMENTARY ARREAR SHEET ----------------
+        # ---------------- TAB 3: SALARY SLIPS, BANK LETTERS, ARREARS & OVERPAYMENT CARRY-FORWARD ----------------
         with tab_payouts:
             if arrear_records:
                 tot_arrear_due = sum([float(r["Arrear_Balance_Due"]) for r in arrear_records])
                 st.warning(
                     f"💰 **Supplementary / Arrear Balance Payment Sheet ({wage_period_str}):** "
                     f"**{len(arrear_records)} employee(s)** have a positive balance payable of **₹{tot_arrear_due:,.0f}** "
-                    f"due to retroactive W.E.F. rate revision or post-lock adjustment."
+                    f"due to post-lock attendance increase or retroactive W.E.F. rate revision."
                 )
                 with st.container(border=True):
                     arr_view_df = pd.DataFrame([
@@ -5064,6 +5126,43 @@ def render_attendance_module(
                                 file_name=f"Arrear_Balance_NEFT_Letter_{wage_period_str}.pdf",
                                 mime="application/pdf", type="primary", use_container_width=True
                             )
+                st.markdown("---")
+
+            if overpaid_records:
+                tot_overpaid_amt = sum([float(r["Carry_Fwd_Advance (₹)"]) for r in overpaid_records])
+                st.error(
+                    f"🔻 **Post-Lock Overpayment / Reduced Attendance Recovery ({wage_period_str}):** "
+                    f"**{len(overpaid_records)} employee(s)** received **₹{tot_overpaid_amt:,.0f}** extra in {wage_period_str} "
+                    f"after attendance/rate reduction. Post this to **{next_m_first_dt}** Carry-Forward Advance Ledger to deduct automatically from next month's wages:"
+                )
+                with st.container(border=True):
+                    op_df_view = pd.DataFrame(overpaid_records)
+                    st.dataframe(op_df_view, use_container_width=True, hide_index=True)
+
+                    pending_op = [r for r in overpaid_records if r["Worker_ID"] not in already_posted_overpay_wids]
+                    if pending_op and is_admin:
+                        if st.button(f"💸 Post {len(pending_op)} Pending Overpayment(s) (₹{sum(r['Carry_Fwd_Advance (₹)'] for r in pending_op):,.0f}) to Next Month Carry-Forward Advance ({next_m_first_dt})", type="primary", key=f"btn_post_op_cf_{target_ym}"):
+                            adv_cur_op = load_fn("worker_advances")
+                            if adv_cur_op.empty or "Txn_ID" not in adv_cur_op.columns:
+                                adv_cur_op = pd.DataFrame(columns=ADVANCE_LOG_COLS)
+                            base_ts_op = int(time.time())
+                            new_op_rows = []
+                            for idx_op, opr in enumerate(pending_op):
+                                new_op_rows.append({
+                                    "Txn_ID": f"OP-CF-{base_ts_op}-{idx_op + 1}",
+                                    "Date": next_m_first_dt,
+                                    "Worker_ID": opr["Worker_ID"],
+                                    "Worker_Name": opr["Name"],
+                                    "Division": opr["Division"],
+                                    "Amount": float(opr["Carry_Fwd_Advance (₹)"]),
+                                    "Payment_Mode": "Bank Transfer",
+                                    "Supervisor": current_user,
+                                    "Remarks": overpay_rem_tag
+                                })
+                            merged_op_adv = pd.concat([adv_cur_op, pd.DataFrame(new_op_rows)], ignore_index=True)
+                            if save_fn("worker_advances", merged_op_adv[ADVANCE_LOG_COLS]):
+                                st.success(f"Posted {len(new_op_rows)} overpayment recovery entries to {next_m_first_dt} Carry-Forward Advance Ledger!")
+                                st.rerun()
                 st.markdown("---")
 
             with st.container(border=True):
