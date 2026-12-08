@@ -4112,15 +4112,15 @@ def render_attendance_module(
                 rev_net_v = float(live_p.get("Net_Payable", 0.0))
                 diff_v = round(rev_net_v - paid_net_v, 0)
 
-                reasons_adj = []
+               reasons_adj = []
                 if abs(float(live_p["Base_Rate"]) - float(paid_snap["Base_Rate"])) > 0.01:
-                    reasons_adj.append(f"Rate ₹{paid_snap['Base_Rate']:g} -> ₹{live_p['Base_Rate']:g}")
+                    reasons_adj.append(f"Rate Rs.{paid_snap['Base_Rate']:g} -> Rs.{live_p['Base_Rate']:g}")
                 if abs(float(live_p["Total_Days"]) - float(paid_snap["Total_Days"])) > 0.01:
                     reasons_adj.append(f"Days {paid_snap['Total_Days']:g} -> {live_p['Total_Days']:g}")
                 if abs(float(live_p["OT_Hours"]) - float(paid_snap["OT_Hours"])) > 0.01:
                     reasons_adj.append(f"OT {paid_snap['OT_Hours']:g}h -> {live_p['OT_Hours']:g}h")
                 if abs(float(live_p["Advance_Deducted"]) - float(paid_snap["Advance_Deducted"])) > 0.01:
-                    reasons_adj.append(f"Adv Ded ₹{paid_snap['Advance_Deducted']:g} -> ₹{live_p['Advance_Deducted']:g}")
+                    reasons_adj.append(f"Adv Ded Rs.{paid_snap['Advance_Deducted']:g} -> Rs.{live_p['Advance_Deducted']:g}")
                 if not reasons_adj:
                     reasons_adj.append("Post-Lock Attendance / Rate Adjustment")
                 reason_str = ", ".join(reasons_adj)
