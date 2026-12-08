@@ -4701,13 +4701,23 @@ def render_attendance_module(
                                 st.error("Please enter a reason to unlock.")
                             else:
                                 lock_df = load_fn("payroll_month_locks")
-                                if not lock_df.empty and "Wages_Period" in lock_df.columns:
+                                if lock_df is not None and not lock_df.empty and "Wages_Period" in lock_df.columns:
                                     lock_df = lock_df[lock_df["Wages_Period"].astype(str).str.strip() != target_ym].copy()
-                                if lock_df.empty:
+                                else:
                                     lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
+                                if lock_df.empty:
+                                    lock_df = pd.DataFrame([{
+                                        "Wages_Period": "UNLOCKED_PLACEHOLDER",
+                                        "Status": "UNLOCKED",
+                                        "Locked_By": f"{user_display_name} ({current_user})",
+                                        "Locked_At": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                        "Form_XVII_Total": 0.0,
+                                        "Net_Payout_Total": 0.0,
+                                        "Remarks": f"Unlocked {wage_period_str}: {unlock_reason}"
+                                    }])
                                 if save_fn("payroll_month_locks", lock_df[PAYROLL_LOCK_COLS]):
                                     log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_UNLOCKED", unlock_reason)
-                                    st.success(f"{wage_period_str} unlocked! Edit attendance/rates now, then click 'Re-Lock & Keep Original Paid Snapshot' in Tab 2.")
+                                    st.success(f"{wage_period_str} unlocked!")
                                     st.rerun()
 
             if recon_rows:
