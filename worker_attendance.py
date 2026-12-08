@@ -164,7 +164,13 @@ GENERAL_STAFF_ROLES = [
 COMPANY_CURRENT_AC = "482025110000105"
 
 
-# ----------------- SAFE PANDAS UPDATE, COLUMN MAPPER & VALIDATION HELPERS -----------------
+# ----------------- SAFE PANDAS UPDATE, PDF TEXT SANITIZER & VALIDATION HELPERS -----------------
+def _pdf_safe_str(val):
+    s = str(val or "")
+    s = s.replace("₹", "Rs.").replace("→", "->").replace("—", "-").replace("–", "-").replace("•", "*")
+    return s.encode("latin-1", "replace").decode("latin-1")
+
+
 def safe_update_df_rows(df, mask, updates_dict):
     df = df.copy()
     for col, val in updates_dict.items():
@@ -1769,7 +1775,7 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
 
     pdf.set_font("Helvetica", "B", 10.0)
     pdf.cell(120, 4.4, "To,", ln=False)
-    pdf.cell(66, 4.4, f"Date: {cheque_date}", align="R", ln=True)
+    pdf.cell(66, 4.4, _pdf_safe_str(f"Date: {cheque_date}"), align="R", ln=True)
     pdf.set_x(left_m)
     pdf.cell(usable_w, 4.4, "The Branch Manager,", ln=True)
     pdf.set_x(left_m)
@@ -1780,7 +1786,7 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     pdf.set_x(left_m)
     pdf.cell(usable_w, 4.8, "BANK DETAILS", align="C", ln=True)
     pdf.set_x(left_m)
-    pdf.cell(usable_w, 4.8, letter_subtitle, align="C", ln=True)
+    pdf.cell(usable_w, 4.8, _pdf_safe_str(letter_subtitle), align="C", ln=True)
 
     pdf.ln(1.5)
     total_amount = sum([float(r.get("AMOUNT", 0.0) or 0.0) for r in records_list])
@@ -1789,7 +1795,7 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
     pdf.cell(usable_w, 4.4, "Dear Sir,", ln=True)
     pdf.set_font("Helvetica", "", 10.0)
     pdf.set_x(left_m)
-    body_txt = (
+    body_txt = _pdf_safe_str(
         f"We request you to transfer Rs. {total_amount:,.0f}/- from our Current A/C No. "
         f"{COMPANY_CURRENT_AC} to following account as per the payment details given "
         f"ch.no. {cheque_no} Dated: {cheque_date}"
@@ -1828,8 +1834,8 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
 
         pdf.set_x(left_m)
         amt_fmt = f"{float(r.get('AMOUNT', 0.0) or 0.0):.0f}"
-        name_up = str(r.get("NAME", "")).strip().upper()[:26]
-        branch_up = str(r.get("BANK & BRANCH DETAILS", "")).strip().upper()[:17]
+        name_up = _pdf_safe_str(str(r.get("NAME", "")).strip().upper()[:26])
+        branch_up = _pdf_safe_str(str(r.get("BANK & BRANCH DETAILS", "")).strip().upper()[:17])
 
         pdf.set_font("Helvetica", "", 9.2)
         pdf.cell(col_widths[0], row_h, str(idx), border=1, align="C")
@@ -1837,8 +1843,8 @@ def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no,
         pdf.cell(col_widths[1], row_h, name_up, border=1, align="L")
         pdf.cell(col_widths[2], row_h, amt_fmt, border=1, align="R")
         pdf.set_font("Courier", "B", 9.2)
-        pdf.cell(col_widths[3], row_h, str(r.get("BENEFICIARY ACCOUNT NO", "")), border=1, align="C")
-        pdf.cell(col_widths[4], row_h, str(r.get("IFSC CODE", "")), border=1, align="C")
+        pdf.cell(col_widths[3], row_h, _pdf_safe_str(r.get("BENEFICIARY ACCOUNT NO", "")), border=1, align="C")
+        pdf.cell(col_widths[4], row_h, _pdf_safe_str(r.get("IFSC CODE", "")), border=1, align="C")
         pdf.set_font("Helvetica", "", 8.5)
         pdf.cell(col_widths[5], row_h, branch_up, border=1, align="L")
         pdf.ln()
@@ -1917,7 +1923,7 @@ def generate_atm_id_cards_pdf(workers_df, logo_fn, load_media_fn=None):
         pdf.set_x(x0 + 16.5)
         pdf.cell(66, 3.5, "TATA STEEL WEST BOKARO | VENDOR CODE: ID47")
 
-        wid = str(emp.get("Worker_ID", ""))
+        wid = _pdf_safe_str(emp.get("Worker_ID", ""))
         pdf.set_fill_color(15, 23, 42)
         pdf.set_text_color(255, 255, 255)
         pdf.set_font("Courier", "B", 8.5)
@@ -1944,12 +1950,12 @@ def generate_atm_id_cards_pdf(workers_df, logo_fn, load_media_fn=None):
             pdf.set_xy(x0 + 3.5, y0 + 25.5)
             pdf.cell(19.0, 3.5, "PHOTO", align="C")
 
-        wname = str(emp.get("Full_Name", "")).upper()[:24]
-        wfather = str(emp.get("Father_Husband_Name", "")).strip().upper()[:22]
-        wrole = str(emp.get("Designation", ""))[:26]
-        wdiv = str(emp.get("Division", ""))
-        wphone = str(emp.get("Contact_No", "")) or "N/A"
-        wref = str(emp.get("Govt_ID_Ref", "")) or wid
+        wname = _pdf_safe_str(str(emp.get("Full_Name", "")).upper()[:24])
+        wfather = _pdf_safe_str(str(emp.get("Father_Husband_Name", "")).strip().upper()[:22])
+        wrole = _pdf_safe_str(str(emp.get("Designation", ""))[:26])
+        wdiv = _pdf_safe_str(emp.get("Division", ""))
+        wphone = _pdf_safe_str(emp.get("Contact_No", "") or "N/A")
+        wref = _pdf_safe_str(emp.get("Govt_ID_Ref", "") or wid)
 
         pdf.set_text_color(15, 23, 42)
         pdf.set_font("Helvetica", "B", 9.2)
@@ -2032,23 +2038,23 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
         pdf.set_text_color(255, 255, 255)
         pdf.set_font("Helvetica", "B", 7.4 if is_supplementary else 7.8)
         pdf.set_xy(x0 + 126.0 if is_supplementary else x0 + 132.0, y0 + 2.8)
-        badge_txt = f"ARREAR SLIP: {wage_period_label}" if is_supplementary else f"PAY SLIP: {wage_period_label}"
+        badge_txt = _pdf_safe_str(f"ARREAR SLIP: {wage_period_label}" if is_supplementary else f"PAY SLIP: {wage_period_label}")
         pdf.cell(57.0 if is_supplementary else 51.0, 6.8, badge_txt, align="C", fill=True)
 
         pdf.set_text_color(15, 23, 42)
         pdf.set_font("Helvetica", "B", 7.6)
         pdf.set_xy(x0 + 3.0, y0 + 15.2)
         f_txt = f" (S/o W/o {s['Father_Husband_Name']})" if str(s.get("Father_Husband_Name", "")).strip() else ""
-        pdf.cell(108, 4.3, f"{s['Worker_Name']}{f_txt} [{s['Worker_ID']}]")
-        pdf.cell(72, 4.3, f"{s['Designation']} [{s['Skill_Category']}]", align="R")
+        pdf.cell(108, 4.3, _pdf_safe_str(f"{s['Worker_Name']}{f_txt} [{s['Worker_ID']}]"))
+        pdf.cell(72, 4.3, _pdf_safe_str(f"{s['Designation']} [{s['Skill_Category']}]"), align="R")
 
         pdf.set_font("Helvetica", "", 7.2)
         pdf.set_xy(x0 + 3.0, y0 + 19.6)
         b_disp = s["Bank_Account_No"] if s["Bank_Account_No"] else "Cash"
         i_disp = s["Bank_IFSC_Code"] if s["Bank_IFSC_Code"] else "N/A"
         fuel_tag = f"  |  Fuel Allw: Rs.{s['Fuel_Allowance']:,.0f}" if float(s.get("Fuel_Allowance", 0)) > 0 else ""
-        pdf.cell(104, 4.0, f"Dept: {s['Division']}  |  Rate: Rs.{s['Base_Rate']:.0f}{fuel_tag}")
-        pdf.cell(76, 4.0, f"A/C: {b_disp} ({i_disp})", align="R")
+        pdf.cell(104, 4.0, _pdf_safe_str(f"Dept: {s['Division']}  |  Rate: Rs.{s['Base_Rate']:.0f}{fuel_tag}"))
+        pdf.cell(76, 4.0, _pdf_safe_str(f"A/C: {b_disp} ({i_disp})"), align="R")
 
         t_y = y0 + 25.0
         pdf.set_fill_color(241, 245, 249)
@@ -2080,7 +2086,8 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
             pdf.set_font("Helvetica", "B", 6.8)
             pdf.set_text_color(30, 41, 59)
             pdf.set_xy(x0 + 3.0, y0 + 40.5)
-            pdf.cell(180, 4.0, f"Reason: {s.get('Arrear_Reason', 'Retroactive Rate / Attendance Adjustment')}")
+            rsn_safe = _pdf_safe_str(s.get("Arrear_Reason", "Retroactive Rate / Attendance Adjustment"))
+            pdf.cell(180, 4.0, f"Reason: {rsn_safe}")
         else:
             w_cols = [18, 20, 16, 26, 22, 22, 24, 38]
             h_cols = ["Punch", "Non-Punch", "OT Hrs", "Gross", f"PF ({epf_pct_disp})", f"ESIC ({esic_pct_disp})", "Adv. Ded.", "NET PAYABLE"]
@@ -2123,7 +2130,7 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
                 pdf.set_font("Helvetica", "B", 6.8)
                 pdf.set_text_color(30, 41, 59)
                 pdf.set_xy(x0 + 3.0, y0 + 40.5)
-                pdf.cell(180, 4.0, "Breakup: " + "  |  ".join(adv_parts))
+                pdf.cell(180, 4.0, _pdf_safe_str("Breakup: " + "  |  ".join(adv_parts)))
 
         pdf.set_text_color(15, 23, 42)
         pdf.set_font("Helvetica", "B", 7.6)
@@ -4031,7 +4038,7 @@ def render_attendance_module(
                 if not disp_adv.empty and "Txn_ID" in disp_adv.columns:
                     st.dataframe(disp_adv.iloc[::-1][["Date", "Worker_Name", "Amount", "Payment_Mode", "Supervisor", "Remarks"]].head(20), use_container_width=True, hide_index=True)
 
-   # 8. MONTHLY WAGES, FORM XVI + XVII SYNC, FROZEN SNAPSHOT, SUPPLEMENTARY ARREAR SHEET & BANK LETTERS
+    # 8. MONTHLY WAGES, FORM XVI + XVII SYNC, RECONCILIATION (ARREAR & RECOVERY) & BANK LETTERS
     elif current_view == "Monthly Wages & Payout Summary":
         st.markdown("#### Monthly Wages, Biometric Sync & Payouts")
         w_master_full = load_fn("worker_master")
@@ -4083,10 +4090,10 @@ def render_attendance_module(
             stat_cfg, fuel_map, rate_hist_all, wage_rates_all, snaps_cache, True
         )
 
-        # Compute Arrears (Underpaid -> Arrear Sheet) & Overpayments (Overpaid -> Next Month Carry-Forward Advance)
+        # Compute Arrears & Overpayments by comparing Locked Paid Snapshot vs Live Recalculation
         arrear_records = []
         overpaid_records = []
-        arrear_boi_batch, arrear_neft_batch = [], []
+        live_recalc_results = {}
 
         next_m_year = sel_year + 1 if month_num == 12 else sel_year
         next_m_num = 1 if month_num == 12 else month_num + 1
@@ -4111,7 +4118,7 @@ def render_attendance_module(
                 paid_net_v = float(paid_snap.get("Net_Payable", 0.0))
                 rev_net_v = float(live_p.get("Net_Payable", 0.0))
                 diff_v = round(rev_net_v - paid_net_v, 0)
-                
+
                 reasons_adj = []
                 if abs(float(live_p["Base_Rate"]) - float(paid_snap["Base_Rate"])) > 0.01:
                     reasons_adj.append(f"Rate Rs.{paid_snap['Base_Rate']:g} -> Rs.{live_p['Base_Rate']:g}")
@@ -4132,30 +4139,18 @@ def render_attendance_module(
                     arr_item["Arrear_Reason"] = reason_str
                     arrear_records.append(arr_item)
 
-                    if is_valid_bank_for_transfer(live_p["Bank_Account_No"], live_p["Bank_IFSC_Code"]):
-                        b_entry = {
-                            "NAME": live_p["Worker_Name"],
-                            "AMOUNT": diff_v,
-                            "BENEFICIARY ACCOUNT NO": live_p["Bank_Account_No"],
-                            "IFSC CODE": live_p["Bank_IFSC_Code"],
-                            "BANK & BRANCH DETAILS": live_p["Bank_Branch_Details"]
-                        }
-                        if live_p["Bank_IFSC_Code"].startswith("BKID"):
-                            arrear_boi_batch.append(b_entry)
-                        else:
-                            arrear_neft_batch.append(b_entry)
-
                 elif diff_v <= -1.0:
                     overpay_amt = abs(diff_v)
                     overpaid_records.append({
+                        "Deduct_Next_Month": (wid_a not in already_posted_overpay_wids),
                         "Worker_ID": wid_a,
                         "Name": live_p["Worker_Name"],
                         "Division": live_p["Division"],
                         "Already_Paid (₹)": paid_net_v,
                         "Revised_Net (₹)": rev_net_v,
-                        "Carry_Fwd_Advance (₹)": overpay_amt,
+                        "Deduct_Amount (₹)": overpay_amt,
                         "Reason": reason_str,
-                        "Status": "✅ Posted to Next Month" if wid_a in already_posted_overpay_wids else "⏳ Pending Post"
+                        "Status": "✅ Already Posted" if wid_a in already_posted_overpay_wids else "⏳ Pending"
                     })
 
         recon_rows = []
@@ -4249,12 +4244,12 @@ def render_attendance_module(
 
         lock_tag_tab = " • 🔒 PAID" if is_cur_month_locked else ""
         adj_cnt_tot = len(arrear_records) + len(overpaid_records)
-        arrear_tag_tab = f" • ⚖️ {adj_cnt_tot} Adj." if adj_cnt_tot > 0 else ""
+        recon_adj_tag = f" • ⚖️ {adj_cnt_tot} Adj." if adj_cnt_tot > 0 else ""
         sync_badge = f"XVI {'✅' if is_f16_uploaded_for_month else '⚠️'} | XVII {'✅' if is_f17_saved else '⚠️'}"
         tab_sync, tab_recon, tab_payouts, tab_fuel = st.tabs([
             f"📥 1. Form XVI & XVII Sync ({sync_badge})",
-            f"📊 2. Payroll & Reconciliation ({len(recon_rows)}{lock_tag_tab})",
-            f"🧾 3. Salary Slips & Bank Letters{arrear_tag_tab}",
+            f"📊 2. Payroll & Reconciliation ({len(recon_rows)}{lock_tag_tab}{recon_adj_tag})",
+            f"🧾 3. Salary Slips & Bank Letters",
             f"⛽ 4. Fuel Allowance ({len(fuel_map)})"
         ])
 
@@ -4687,13 +4682,16 @@ def render_attendance_module(
                                         st.success(f"Committed {len(new_records)} records!")
                                         st.rerun()
 
-        # ---------------- TAB 2: PAYROLL, SELECTIVE FULL-COST RESOLVER & FROZEN SNAPSHOT LOCK ----------------
+        # ---------------- TAB 2: PAYROLL, SELECTIVE ARREAR / RECOVERY & FROZEN SNAPSHOT LOCK ----------------
+        selected_arrear_records = []
+        arrear_boi_batch, arrear_neft_batch = [], []
+
         with tab_recon:
             if is_cur_month_locked:
                 st.error(
                     f"🔒 **{wage_period_str} IS MARKED AS PAID & LOCKED (FROZEN SNAPSHOT ACTIVE)** "
                     f"(Locked by `{lock_info.get('Locked_By', 'Admin')}` on `{lock_info.get('Locked_At', '')}`). "
-                    f"Original Paid Snapshot is preserved; any post-lock attendance/rate increases go to Arrears and decreases go to Next-Month Carry-Forward Advance."
+                    f"Original Paid Snapshot is preserved; review Selective Arrears & Overpayment Recoveries below."
                 )
                 if is_admin:
                     with st.expander("🔓 Admin Emergency Unlock (Re-open Month to Edit Attendance)", expanded=False):
@@ -4709,7 +4707,7 @@ def render_attendance_module(
                                     lock_df = pd.DataFrame(columns=PAYROLL_LOCK_COLS)
                                 if save_fn("payroll_month_locks", lock_df[PAYROLL_LOCK_COLS]):
                                     log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_UNLOCKED", unlock_reason)
-                                    st.success(f"{wage_period_str} unlocked! Edit attendance/rates now, then click 'Re-Lock Original Paid Snapshot' in Tab 2.")
+                                    st.success(f"{wage_period_str} unlocked! Edit attendance/rates now, then click 'Re-Lock & Keep Original Paid Snapshot' in Tab 2.")
                                     st.rerun()
 
             if recon_rows:
@@ -4721,6 +4719,123 @@ def render_attendance_module(
                 k_r4.metric("Advance Adjusted", f"₹{recon_df_view['Adv. Ded. (₹)'].sum():,.0f}")
 
                 st.dataframe(recon_df_view, use_container_width=True, hide_index=True)
+
+                # --- SELECTIVE ARREAR RECONCILIATION TABLE (IN TAB 2) ---
+                if arrear_records:
+                    st.markdown("---")
+                    st.warning(
+                        f"💰 **Selective Supplementary / Arrear Reconciliation ({wage_period_str}):** "
+                        f"Tick **Pay in Bank?** for employees whose arrear cheque / bank transfer you want to generate in Tab 3 (or mark as Paid once transferred):"
+                    )
+                    with st.container(border=True):
+                        arr_edit_df = pd.DataFrame([
+                            {
+                                "Pay_in_Bank": True,
+                                "Worker ID": r["Worker_ID"],
+                                "Name": r["Worker_Name"],
+                                "Revised Rate (₹)": r["Base_Rate"],
+                                "Already Paid (₹)": r["Already_Paid_Net"],
+                                "Revised Net (₹)": r["Net_Payable"],
+                                "Arrear Payable (₹)": r["Arrear_Balance_Due"],
+                                "Reason": r["Arrear_Reason"]
+                            }
+                            for r in arrear_records
+                        ])
+                        edited_arr_df = st.data_editor(
+                            arr_edit_df,
+                            use_container_width=True,
+                            hide_index=True,
+                            disabled=["Worker ID", "Name", "Revised Rate (₹)", "Already Paid (₹)", "Revised Net (₹)", "Reason"],
+                            column_config={
+                                "Pay_in_Bank": st.column_config.CheckboxColumn("Pay in Bank?", default=True),
+                                "Arrear Payable (₹)": st.column_config.NumberColumn("Arrear Payable (₹)", min_value=0.0, step=10.0)
+                            },
+                            key=f"selective_arr_ed_{target_ym}"
+                        )
+
+                        selected_arr_wids = set(edited_arr_df[edited_arr_df["Pay_in_Bank"] == True]["Worker ID"].astype(str).tolist())
+                        override_arr_amt = dict(zip(edited_arr_df["Worker ID"].astype(str), pd.to_numeric(edited_arr_df["Arrear Payable (₹)"], errors="coerce").fillna(0.0)))
+
+                        for r in arrear_records:
+                            if r["Worker_ID"] in selected_arr_wids:
+                                r_copy = dict(r)
+                                r_copy["Arrear_Balance_Due"] = float(override_arr_amt.get(r["Worker_ID"], r["Arrear_Balance_Due"]))
+                                if r_copy["Arrear_Balance_Due"] > 0:
+                                    selected_arrear_records.append(r_copy)
+                                    if is_valid_bank_for_transfer(r_copy["Bank_Account_No"], r_copy["Bank_IFSC_Code"]):
+                                        b_entry = {
+                                            "NAME": r_copy["Worker_Name"],
+                                            "AMOUNT": r_copy["Arrear_Balance_Due"],
+                                            "BENEFICIARY ACCOUNT NO": r_copy["Bank_Account_No"],
+                                            "IFSC CODE": r_copy["Bank_IFSC_Code"],
+                                            "BANK & BRANCH DETAILS": r_copy["Bank_Branch_Details"]
+                                        }
+                                        if r_copy["Bank_IFSC_Code"].startswith("BKID"):
+                                            arrear_boi_batch.append(b_entry)
+                                        else:
+                                            arrear_neft_batch.append(b_entry)
+
+                        tot_sel_arr = sum([x["Arrear_Balance_Due"] for x in selected_arrear_records])
+                        st.info(
+                            f"Selected for Arrear Payout: **{len(selected_arrear_records)} of {len(arrear_records)} employee(s)** • "
+                            f"Total Arrear Amount: **₹{tot_sel_arr:,.0f}** → Go to **Tab 3 (Salary Slips & Bank Letters)** to download Arrear Slips & Cheque Letters or mark as Paid."
+                        )
+
+                # --- SELECTIVE OVERPAYMENT / CARRY-FORWARD RECOVERY TABLE (IN TAB 2) ---
+                if overpaid_records:
+                    st.markdown("---")
+                    st.error(
+                        f"🔻 **Selective Overpayment / Reduced Attendance Recovery ({wage_period_str}):** "
+                        f"Tick **Deduct Next Month?** only for employees whose extra paid amount you want to recover in **{next_m_first_dt}** wages:"
+                    )
+                    with st.container(border=True):
+                        op_df_init = pd.DataFrame(overpaid_records)
+                        edited_op_df = st.data_editor(
+                            op_df_init,
+                            use_container_width=True,
+                            hide_index=True,
+                            disabled=["Worker_ID", "Name", "Division", "Already_Paid (₹)", "Revised_Net (₹)", "Reason", "Status"],
+                            column_config={
+                                "Deduct_Next_Month": st.column_config.CheckboxColumn("Deduct Next Month?", default=True),
+                                "Deduct_Amount (₹)": st.column_config.NumberColumn("Deduct Amount (₹)", min_value=0.0, step=10.0)
+                            },
+                            key=f"selective_op_ed_{target_ym}"
+                        )
+
+                        chosen_op_rows = edited_op_df[
+                            (edited_op_df["Deduct_Next_Month"] == True) &
+                            (pd.to_numeric(edited_op_df["Deduct_Amount (₹)"], errors="coerce").fillna(0.0) > 0)
+                        ]
+                        tot_chosen_op = float(pd.to_numeric(chosen_op_rows["Deduct_Amount (₹)"], errors="coerce").fillna(0.0).sum())
+                        st.caption(f"Selected to Deduct Next Month: **{len(chosen_op_rows)} of {len(overpaid_records)} employee(s)** • Total Recovery: **₹{tot_chosen_op:,.0f}**")
+
+                        if not chosen_op_rows.empty and is_admin:
+                            if st.button(f"💸 Post {len(chosen_op_rows)} Selected Recovery(s) (₹{tot_chosen_op:,.0f}) to Next Month Advance ({next_m_first_dt})", type="primary", key=f"btn_post_op_cf_{target_ym}"):
+                                adv_cur_op = load_fn("worker_advances")
+                                if adv_cur_op.empty or "Txn_ID" not in adv_cur_op.columns:
+                                    adv_cur_op = pd.DataFrame(columns=ADVANCE_LOG_COLS)
+                                base_ts_op = int(time.time())
+                                new_op_rows = []
+                                for idx_op, opr in chosen_op_rows.iterrows():
+                                    op_wid_s = str(opr["Worker_ID"]).strip()
+                                    adv_cur_op = adv_cur_op[
+                                        ~((adv_cur_op["Worker_ID"].astype(str).str.strip() == op_wid_s) & (adv_cur_op["Remarks"].astype(str).str.strip() == overpay_rem_tag))
+                                    ].copy()
+                                    new_op_rows.append({
+                                        "Txn_ID": f"OP-CF-{base_ts_op}-{idx_op + 1}",
+                                        "Date": next_m_first_dt,
+                                        "Worker_ID": op_wid_s,
+                                        "Worker_Name": str(opr["Name"]).strip(),
+                                        "Division": str(opr["Division"]).strip(),
+                                        "Amount": float(pd.to_numeric(opr["Deduct_Amount (₹)"], errors="coerce") or 0.0),
+                                        "Payment_Mode": "Bank Transfer",
+                                        "Supervisor": current_user,
+                                        "Remarks": overpay_rem_tag
+                                    })
+                                merged_op_adv = pd.concat([adv_cur_op, pd.DataFrame(new_op_rows)], ignore_index=True)
+                                if save_fn("worker_advances", merged_op_adv[ADVANCE_LOG_COLS]):
+                                    st.success(f"Posted {len(new_op_rows)} selected recovery entries (₹{tot_chosen_op:,.0f}) to {next_m_first_dt} Carry-Forward Advance Ledger!")
+                                    st.rerun()
 
                 # --- SELECTIVE MISMATCH & FULL COMPANY COST RESOLVER ---
                 already_posted_excess_wids = set()
@@ -4965,7 +5080,7 @@ def render_attendance_module(
                             st.info(f"ℹ️ **Original Paid Snapshot Found ({len(existing_period_snap)} workers):** Choose how to re-lock after your attendance/rate edits:")
                             rl_c1, rl_c2 = st.columns(2)
                             with rl_c1:
-                                if st.button(f"🔒 Re-Lock & Keep Original Paid Snapshot (Generate Arrear / Carry-Fwd)", type="primary", use_container_width=True, key=f"btn_relock_keep_{target_ym}"):
+                                if st.button("🔒 Re-Lock & Keep Original Paid Snapshot (Generate Arrear / Carry-Fwd)", type="primary", use_container_width=True, key=f"btn_relock_keep_{target_ym}"):
                                     now_lock_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                                     lock_df = load_fn("payroll_month_locks")
                                     if lock_df.empty or "Wages_Period" not in lock_df.columns:
@@ -4986,7 +5101,7 @@ def render_attendance_module(
                                     upd_lock_df = pd.concat([lock_df, pd.DataFrame([new_lock_row])], ignore_index=True)
                                     if save_fn("payroll_month_locks", upd_lock_df[PAYROLL_LOCK_COLS]):
                                         log_attendance_activity(load_fn, save_fn, target_ym, f"{user_display_name} ({current_user})", "MONTH_RELOCKED_PRESERVE", f"Preserved original paid snapshot for {wage_period_str}")
-                                        st.success(f"🔒 Re-locked {wage_period_str} preserving original paid figures! Check Tab 3 for Arrears & Carry-Forward Advances.")
+                                        st.success(f"🔒 Re-locked {wage_period_str} preserving original paid figures! Review Selective Arrears & Carry-Forward Advances above.")
                                         st.rerun()
                             with rl_c2:
                                 btn_lock_label = f"🔄 Overwrite Snapshot & Lock {wage_period_str}"
@@ -5069,30 +5184,16 @@ def render_attendance_module(
             else:
                 st.info(f"No attendance or payroll data found for {wage_period_str}.")
 
-        # ---------------- TAB 3: SALARY SLIPS, BANK LETTERS, ARREARS & OVERPAYMENT CARRY-FORWARD ----------------
+        # ---------------- TAB 3: SALARY SLIPS, BANK LETTERS & ARREAR PAYOUTS ----------------
         with tab_payouts:
-            if arrear_records:
-                tot_arrear_due = sum([float(r["Arrear_Balance_Due"]) for r in arrear_records])
+            if selected_arrear_records:
+                tot_sel_arr_p3 = sum([float(r["Arrear_Balance_Due"]) for r in selected_arrear_records])
                 st.warning(
-                    f"💰 **Supplementary / Arrear Balance Payment Sheet ({wage_period_str}):** "
-                    f"**{len(arrear_records)} employee(s)** have a positive balance payable of **₹{tot_arrear_due:,.0f}** "
-                    f"due to post-lock attendance increase or retroactive W.E.F. rate revision."
+                    f"💰 **Supplementary / Arrear Cheque & Slips ({wage_period_str}):** "
+                    f"**{len(selected_arrear_records)} selected employee(s)** • Total Arrear Payout: **₹{tot_sel_arr_p3:,.0f}** "
+                    f"*(Manage selection in Tab 2 → Selective Arrear Reconciliation)*"
                 )
                 with st.container(border=True):
-                    arr_view_df = pd.DataFrame([
-                        {
-                            "Worker ID": r["Worker_ID"],
-                            "Name": r["Worker_Name"],
-                            "Revised Rate (₹)": r["Base_Rate"],
-                            "Already Paid (₹)": r["Already_Paid_Net"],
-                            "Revised Net (₹)": r["Net_Payable"],
-                            "Balance / Arrear Due (₹)": r["Arrear_Balance_Due"],
-                            "Reason": r["Arrear_Reason"]
-                        }
-                        for r in arrear_records
-                    ])
-                    st.dataframe(arr_view_df, use_container_width=True, hide_index=True)
-
                     ar_c1, ar_c2, ar_c3 = st.columns([1.1, 1.1, 1.1])
                     with ar_c1:
                         chq_no_arr = st.text_input("Cheque No (Arrear Payout)", value="238885", key=f"chq_arr_{target_ym}").strip()
@@ -5101,8 +5202,8 @@ def render_attendance_module(
                     with ar_c3:
                         if FPDF_AVAILABLE:
                             st.download_button(
-                                label=f"🧾 Download Arrear Slips PDF ({len(arrear_records)})",
-                                data=generate_compact_salary_slips_pdf(arrear_records, wage_period_str, logo_fn, stat_cfg, is_supplementary=True),
+                                label=f"🧾 Download Arrear Slips PDF ({len(selected_arrear_records)})",
+                                data=generate_compact_salary_slips_pdf(selected_arrear_records, wage_period_str, logo_fn, stat_cfg, is_supplementary=True),
                                 file_name=f"M_s_INDU_SAO_Arrear_Slips_{wage_period_str}.pdf",
                                 mime="application/pdf", type="primary", use_container_width=True
                             )
@@ -5112,7 +5213,7 @@ def render_attendance_module(
                         if arrear_boi_batch and FPDF_AVAILABLE:
                             tot_aboi = sum([x["AMOUNT"] for x in arrear_boi_batch])
                             st.download_button(
-                                label=f"📥 Download Arrear BOI Letter ({len(arrear_boi_batch)} Workers • ₹{tot_aboi:,.0f})",
+                                label=f"📥 Download Arrear BOI Letter ({len(arrear_boi_batch)} Workers • Rs.{tot_aboi:,.0f})",
                                 data=generate_bank_authority_letter_pdf("BOI", arrear_boi_batch, chq_no_arr, chq_dt_arr, letterhead_fn, f"SUB: Transfer of Supplementary / Arrear Wages ({wage_period_str}) to below A/C"),
                                 file_name=f"Arrear_Balance_BOI_Letter_{wage_period_str}.pdf",
                                 mime="application/pdf", type="primary", use_container_width=True
@@ -5121,48 +5222,66 @@ def render_attendance_module(
                         if arrear_neft_batch and FPDF_AVAILABLE:
                             tot_aneft = sum([x["AMOUNT"] for x in arrear_neft_batch])
                             st.download_button(
-                                label=f"📥 Download Arrear NEFT Letter ({len(arrear_neft_batch)} Workers • ₹{tot_aneft:,.0f})",
+                                label=f"📥 Download Arrear NEFT Letter ({len(arrear_neft_batch)} Workers • Rs.{tot_aneft:,.0f})",
                                 data=generate_bank_authority_letter_pdf("NEFT", arrear_neft_batch, chq_no_arr, chq_dt_arr, letterhead_fn, f"SUB: NEFT Transfer of Supplementary / Arrear Wages ({wage_period_str}) to below A/C"),
                                 file_name=f"Arrear_Balance_NEFT_Letter_{wage_period_str}.pdf",
                                 mime="application/pdf", type="primary", use_container_width=True
                             )
-                st.markdown("---")
 
-            if overpaid_records:
-                tot_overpaid_amt = sum([float(r["Carry_Fwd_Advance (₹)"]) for r in overpaid_records])
-                st.error(
-                    f"🔻 **Post-Lock Overpayment / Reduced Attendance Recovery ({wage_period_str}):** "
-                    f"**{len(overpaid_records)} employee(s)** received **₹{tot_overpaid_amt:,.0f}** extra in {wage_period_str} "
-                    f"after attendance/rate reduction. Post this to **{next_m_first_dt}** Carry-Forward Advance Ledger to deduct automatically from next month's wages:"
-                )
-                with st.container(border=True):
-                    op_df_view = pd.DataFrame(overpaid_records)
-                    st.dataframe(op_df_view, use_container_width=True, hide_index=True)
+                    if is_admin:
+                        st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+                        if st.button(
+                            f"✅ Mark {len(selected_arrear_records)} Selected Arrear(s) as PAID (Clear from Arrear Ledger)",
+                            type="secondary",
+                            use_container_width=True,
+                            key=f"btn_mark_arr_paid_{target_ym}"
+                        ):
+                            snaps_df_upd = load_fn("payroll_locked_snapshots")
+                            if not snaps_df_upd.empty and "Wages_Period" in snaps_df_upd.columns and "Worker_ID" in snaps_df_upd.columns:
+                                now_arr_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                                paid_wids_log = []
+                                for arr_r in selected_arrear_records:
+                                    awid = str(arr_r["Worker_ID"]).strip()
+                                    live_full = live_recalc_results.get(awid, arr_r)
+                                    paid_so_far = float(arr_r.get("Already_Paid_Net", 0.0))
+                                    arr_paid_now = float(arr_r.get("Arrear_Balance_Due", 0.0))
+                                    new_settled_net = round(paid_so_far + arr_paid_now, 0)
+                                    new_np_net = max(0.0, new_settled_net - float(live_full.get("Form_XVII_Net", 0.0)))
 
-                    pending_op = [r for r in overpaid_records if r["Worker_ID"] not in already_posted_overpay_wids]
-                    if pending_op and is_admin:
-                        if st.button(f"💸 Post {len(pending_op)} Pending Overpayment(s) (₹{sum(r['Carry_Fwd_Advance (₹)'] for r in pending_op):,.0f}) to Next Month Carry-Forward Advance ({next_m_first_dt})", type="primary", key=f"btn_post_op_cf_{target_ym}"):
-                            adv_cur_op = load_fn("worker_advances")
-                            if adv_cur_op.empty or "Txn_ID" not in adv_cur_op.columns:
-                                adv_cur_op = pd.DataFrame(columns=ADVANCE_LOG_COLS)
-                            base_ts_op = int(time.time())
-                            new_op_rows = []
-                            for idx_op, opr in enumerate(pending_op):
-                                new_op_rows.append({
-                                    "Txn_ID": f"OP-CF-{base_ts_op}-{idx_op + 1}",
-                                    "Date": next_m_first_dt,
-                                    "Worker_ID": opr["Worker_ID"],
-                                    "Worker_Name": opr["Name"],
-                                    "Division": opr["Division"],
-                                    "Amount": float(opr["Carry_Fwd_Advance (₹)"]),
-                                    "Payment_Mode": "Bank Transfer",
-                                    "Supervisor": current_user,
-                                    "Remarks": overpay_rem_tag
-                                })
-                            merged_op_adv = pd.concat([adv_cur_op, pd.DataFrame(new_op_rows)], ignore_index=True)
-                            if save_fn("worker_advances", merged_op_adv[ADVANCE_LOG_COLS]):
-                                st.success(f"Posted {len(new_op_rows)} overpayment recovery entries to {next_m_first_dt} Carry-Forward Advance Ledger!")
-                                st.rerun()
+                                    mask_s = (
+                                        (snaps_df_upd["Wages_Period"].astype(str).str.strip() == target_ym) &
+                                        (snaps_df_upd["Worker_ID"].astype(str).str.strip() == awid)
+                                    )
+                                    snaps_df_upd = safe_update_df_rows(
+                                        snaps_df_upd,
+                                        mask_s,
+                                        {
+                                            "Base_Rate": float(live_full.get("Base_Rate", arr_r["Base_Rate"])),
+                                            "Punch_Days": float(live_full.get("Punch_Days", arr_r["Punch_Days"])),
+                                            "Non_Punch_Days": float(live_full.get("Non_Punch_Days", arr_r["Non_Punch_Days"])),
+                                            "Paid_Leave_Days": float(live_full.get("Paid_Leave_Days", arr_r["Paid_Leave_Days"])),
+                                            "OT_Hours": float(live_full.get("OT_Hours", arr_r["OT_Hours"])),
+                                            "Gross_Wages": float(live_full.get("Gross_Wages", arr_r["Gross_Wages"])),
+                                            "PF_Deduction": float(live_full.get("PF_Deduction", arr_r["PF_Deduction"])),
+                                            "ESIC_Deduction": float(live_full.get("ESIC_Deduction", arr_r["ESIC_Deduction"])),
+                                            "Advance_Deducted": float(live_full.get("Advance_Deducted", arr_r["Advance_Deducted"])),
+                                            "Closing_Carry_Forward": float(live_full.get("Closing_Carry_Forward", arr_r["Closing_Carry_Forward"])),
+                                            "Non_Punch_Net_Pay": new_np_net,
+                                            "Net_Payable": new_settled_net,
+                                            "Locked_At": now_arr_ts
+                                        }
+                                    )
+                                    paid_wids_log.append(f"{awid}:Rs.{arr_paid_now:,.0f}")
+
+                                if save_fn("payroll_locked_snapshots", snaps_df_upd[PAYROLL_SNAPSHOT_COLS]):
+                                    log_attendance_activity(
+                                        load_fn, save_fn, target_ym,
+                                        f"{user_display_name} ({current_user})",
+                                        "ARREAR_MARKED_PAID",
+                                        f"Settled {len(paid_wids_log)} arrear(s) for {wage_period_str}: {', '.join(paid_wids_log)}"
+                                    )
+                                    st.success(f"✅ Marked {len(selected_arrear_records)} arrear payout(s) (₹{tot_sel_arr_p3:,.0f}) as PAID and cleared from the Arrear Ledger!")
+                                    st.rerun()
                 st.markdown("---")
 
             with st.container(border=True):
