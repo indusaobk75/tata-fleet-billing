@@ -305,9 +305,18 @@ def resolve_effective_rate_for_month(wid, skill_cat, current_wtype, current_rate
 def load_locked_snapshots_for_period(load_fn, target_ym):
     snap_map = {}
     try:
+        y_i, m_i = int(target_ym.split("-")[0]), int(target_ym.split("-")[1])
+        m_abbr = calendar.month_name[m_i][:3].lower()
+        y_short = str(y_i)[-2:]
+
+        def _snap_period_ok(val):
+            s = _norm_payroll_ymd(val) if re.match(r"^\d{1,4}[-/]", str(val).strip()) else str(val).strip().lower()
+            sl = str(val).strip().lower()
+            return s.startswith(target_ym) or (target_ym in sl) or (f"{m_abbr}-{y_i}" in sl) or (f"{m_abbr}-{y_short}" in sl)
+
         df = load_fn("payroll_locked_snapshots")
         if df is not None and not df.empty and "Wages_Period" in df.columns and "Worker_ID" in df.columns:
-            sub = df[df["Wages_Period"].astype(str).str.strip() == target_ym]
+            sub = df[df["Wages_Period"].apply(_snap_period_ok)]
             for _, r in sub.iterrows():
                 wid = str(r.get("Worker_ID", "")).strip()
                 if wid:
