@@ -4111,8 +4111,8 @@ def render_attendance_module(
                 paid_net_v = float(paid_snap.get("Net_Payable", 0.0))
                 rev_net_v = float(live_p.get("Net_Payable", 0.0))
                 diff_v = round(rev_net_v - paid_net_v, 0)
-
-               reasons_adj = []
+                
+                reasons_adj = []
                 if abs(float(live_p["Base_Rate"]) - float(paid_snap["Base_Rate"])) > 0.01:
                     reasons_adj.append(f"Rate Rs.{paid_snap['Base_Rate']:g} -> Rs.{live_p['Base_Rate']:g}")
                 if abs(float(live_p["Total_Days"]) - float(paid_snap["Total_Days"])) > 0.01:
