@@ -1635,10 +1635,8 @@ def compute_monthly_payroll_and_advances(
                 total_paid_days = min(float(working_days_in_month), max(punch_days + non_punch_days + paid_leave_days, f17_days))
                 fuel_allowance_earned = round(min(monthly_fuel_cap, (monthly_fuel_cap / float(working_days_in_month)) * total_paid_days), 0) if (monthly_fuel_cap > 0 and total_paid_days > 0) else 0.0
 
-                # Agreed Fixed Salary is Total Gross (inclusive of PF & ESIC)
                 agreed_fixed_gross = round(min(wrate, per_day_fixed * total_paid_days), 0)
 
-                # Statutory daily rate for Form XVI / Punch gross calculation (before PF & ESIC)
                 stat_daily_r = 0.0
                 if wage_rates_df is not None and not wage_rates_df.empty and "Skill_Category" in wage_rates_df.columns:
                     sk_match = wage_rates_df[wage_rates_df["Skill_Category"].astype(str).str.strip() == str(wskill).strip()]
@@ -1662,7 +1660,6 @@ def compute_monthly_payroll_and_advances(
                 if punch_gross > agreed_fixed_gross and non_punch_days == 0 and paid_leave_days == 0:
                     is_f17_higher = True
 
-                # Remaining Top-Up Gross = Agreed Fixed Gross - Form XVI Gross (no PF/ESIC on top-up)
                 non_punch_topup_gross = max(0.0, agreed_fixed_gross - punch_gross) + fuel_allowance_earned
                 gross_total = punch_gross + non_punch_topup_gross
 
@@ -1677,12 +1674,37 @@ def compute_monthly_payroll_and_advances(
                 eligible_fuel_days = min(float(working_days_in_month), effective_present_days)
                 fuel_allowance_earned = round(min(monthly_fuel_cap, (monthly_fuel_cap / float(working_days_in_month)) * eligible_fuel_days), 0) if (monthly_fuel_cap > 0 and eligible_fuel_days > 0) else 0.0
 
-                punch_gross = round(punch_days * wrate, 0)
+                punch_gross_agreed = round(punch_days * wrate, 0)
                 ot_pay = (wrate / 8.0) * ot_hrs
                 non_punch_gross = round(((non_punch_days + paid_leave_days) * wrate) + ot_pay + fuel_allowance_earned, 0)
-                gross_total = punch_gross + non_punch_gross
+                gross_total = punch_gross_agreed + non_punch_gross
 
-                pf_ded, esic_ded = calculate_statutory_pf_esic(punch_gross, stat_cfg)
+                if f17_net > 0:
+                    stat_daily_r = 0.0
+                    if wage_rates_df is not None and not wage_rates_df.empty and "Skill_Category" in wage_rates_df.columns:
+                        sk_match = wage_rates_df[wage_rates_df["Skill_Category"].astype(str).str.strip() == str(wskill).strip()]
+                        if not sk_match.empty:
+                            stat_daily_r = float(pd.to_numeric(sk_match.iloc[0].get("Total_Daily_Rate", 0.0), errors="coerce") or 0.0)
+
+                    f17_days_basis = f17_days if f17_days > 0 else punch_days
+                    if f17_days_basis > 0 and stat_daily_r > 0 and abs(round(f17_days_basis * stat_daily_r, 0) - sum(calculate_statutory_pf_esic(round(f17_days_basis * stat_daily_r, 0), stat_cfg)) - f17_net) <= 5.0:
+                        stat_punch_gross = round(f17_days_basis * stat_daily_r, 0)
+                        pf_ded, esic_ded = calculate_statutory_pf_esic(stat_punch_gross, stat_cfg)
+                    else:
+                        epf_cap_f = float((stat_cfg or {}).get("EPF_WAGE_CEILING", DEFAULT_EPF_WAGE_CEILING))
+                        epf_pct_f = float((stat_cfg or {}).get("EPF_RATE_PCT", DEFAULT_EPF_RATE_PCT)) / 100.0
+                        esic_cap_f = float((stat_cfg or {}).get("ESIC_WAGE_CEILING", DEFAULT_ESIC_WAGE_CEILING))
+                        esic_pct_f = float((stat_cfg or {}).get("ESIC_RATE_PCT", DEFAULT_ESIC_RATE_PCT)) / 100.0
+
+                        est_g = round(f17_net / max(0.5, 1.0 - epf_pct_f - esic_pct_f), 0)
+                        if epf_cap_f > 0 and est_g > epf_cap_f:
+                            est_g = round((f17_net + (epf_cap_f * epf_pct_f)) / max(0.5, 1.0 - esic_pct_f), 0)
+                        if esic_cap_f > 0 and est_g > esic_cap_f:
+                            est_g = round(f17_net + (epf_cap_f * epf_pct_f if epf_cap_f > 0 else est_g * epf_pct_f), 0)
+                        pf_ded, esic_ded = calculate_statutory_pf_esic(est_g, stat_cfg)
+                else:
+                    pf_ded, esic_ded = calculate_statutory_pf_esic(punch_gross_agreed, stat_cfg)
+
                 agreed_net_before_adv = max(0.0, gross_total - pf_ded - esic_ded)
 
                 if f17_net > 0:
@@ -2495,7 +2517,7 @@ def render_attendance_module(
 
         with st.container(border=True):
             st.markdown("###### 🏛️ Statutory EPF & ESIC Wage Ceiling & Contribution Settings")
-            st.caption("Update government EPF / ESIC wage ceilings or percentage rates anytime without modifying code. Applies strictly to Punch wages (Non-Punch wages have zero PF/ESIC).")
+            st.caption("Update government EPF / ESIC wage ceilings or percentage rates anytime without modifying code. Applies strictly to Form XVII / Punch wages (Non-Punch & Enhanced Rate Top-Ups have zero extra PF/ESIC).")
 
             sc1, sc2, sc3, sc4, sc5 = st.columns([1.15, 1.0, 1.15, 1.0, 1.0])
             with sc1:
