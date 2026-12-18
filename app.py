@@ -94,8 +94,10 @@ def load_sheet_df(worksheet_name):
             gc = get_gspread_client()
             sh = gc.open(SHEET_NAME)
             ws = sh.worksheet(worksheet_name)
-            data = ws.get_all_records()
-            df = pd.DataFrame(data)
+            data = ws.get_all_values()
+                if not data:
+            return pd.DataFrame()
+            df = pd.DataFrame(data[1:], columns=data[0])
             for col in expected_cols:
                 if col not in df.columns:
                     df[col] = ""
