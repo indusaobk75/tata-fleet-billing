@@ -119,6 +119,10 @@ def save_sheet_df(worksheet_name, df):
     prepared_values = [[str(c) for c in df_to_save.columns.tolist()]]
     for row in df_to_save.values.tolist():
         prepared_values.append([str(c).strip() if pd.notna(c) and c is not None else "" for c in row])
+        
+    for col in ["Bank_Account_No", "Contact_No", "Govt_ID_Ref"]:
+        if col in df.columns:
+            df[col] = df[col].astype(str).apply(lambda x: f"'{x}" if x.startswith("0") and x.isdigit() else x)
 
     for attempt in range(3):
         try:
