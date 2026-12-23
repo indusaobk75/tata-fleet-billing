@@ -14,6 +14,7 @@ except ImportError:
 
 DEFAULT_EPF_WAGE_CEILING = 25000.0
 DEFAULT_EPF_RATE_PCT = 12.0
+DEFAULT_ESIC_WAGE_CEILING = 21000.0
 DEFAULT_ESIC_RATE_PCT = 0.75
 DEFAULT_EPS_RATE_PCT = 8.33
 
@@ -22,6 +23,7 @@ PF_ACTIVE_MEMBERS_COLS = [
     "EPFO_Member_Name",
     "Father_Name",
     "Mapped_Worker_ID",
+    "EPS_Eligible",
     "Updated_At"
 ]
 
@@ -71,10 +73,26 @@ def _collapse_name(val):
     return re.sub(r"[^A-Z0-9]", "", _strip_salutation(val))
 
 
+def _norm_eps_flag(val):
+    s = _clean_cell(val).upper()
+    if s in ["NO", "N", "FALSE", "0"]:
+        return "No"
+    return "Yes"
+
+
+def _num(val):
+    try:
+        v = float(pd.to_numeric(str(val).replace(",", "").strip(), errors="coerce"))
+        return v if pd.notna(v) else 0.0
+    except Exception:
+        return 0.0
+
+
 def _get_epf_config(load_fn):
     cfg = {
         "EPF_WAGE_CEILING": DEFAULT_EPF_WAGE_CEILING,
         "EPF_RATE_PCT": DEFAULT_EPF_RATE_PCT,
+        "ESIC_WAGE_CEILING": DEFAULT_ESIC_WAGE_CEILING,
         "ESIC_RATE_PCT": DEFAULT_ESIC_RATE_PCT,
     }
     try:
@@ -89,6 +107,75 @@ def _get_epf_config(load_fn):
     except Exception:
         pass
     return cfg
+
+
+def _estimate_gross_from_net(f17_net, epf_cap, ee_pct, esic_cap, esic_pct):
+    """Reverse-calculates gross wages from Form XVII net, respecting both EPF and ESIC ceilings."""
+    if f17_net <= 0:
+        return 0.0
+    epf_dec = float(ee_pct) / 100.0
+    esic_dec = float(esic_pct) / 100.0
+
+    est_g = round(f17_net / max(0.5, 1.0 - epf_dec - esic_dec), 0)
+    if epf_cap > 0 and est_g > epf_cap:
+        est_g = round((f17_net + (epf_cap * epf_dec)) / max(0.5, 1.0 - esic_dec), 0)
+
+    if esic_cap > 0 and est_g > esic_cap:
+        if epf_cap > 0 and f17_net > (epf_cap * (1.0 - epf_dec)):
+            est_g = round(f17_net + (epf_cap * epf_dec), 0)
+        else:
+            est_g = round(f17_net / max(0.5, 1.0 - epf_dec), 0)
+
+    return float(max(0.0, est_g))
+
+
+def _resolve_gross_and_pf(xr, w_row, epf_cap, ee_pct, esic_cap, esic_pct):
+    """
+    Priority 1: Direct Gross / Total (or Basic + DA) & P.F. columns from Form XVII.
+    Priority 2: Approved_Days * Daily Rate (from Form XVII or Worker Master).
+    Priority 3: ESIC-ceiling-aware reverse estimate from Net_Amount_Paid.
+    """
+    # Priority 1: Direct Form XVII columns
+    gross_direct = 0.0
+    for col in ["Gross_Wages", "Total_Wages", "Total", "Total_Earnings"]:
+        if col in xr and _num(xr.get(col)) > 0:
+            gross_direct = _num(xr.get(col))
+            break
+    if gross_direct <= 0:
+        basic_v = _num(xr.get("Basic_Wages", 0))
+        da_v = _num(xr.get("Dearness_Allowance", 0))
+        if (basic_v + da_v) > 0:
+            gross_direct = basic_v + da_v
+
+    pf_direct = 0.0
+    for col in ["PF_Deduction", "EPF_Employee", "PF", "EE_SHARE"]:
+        if col in xr and _num(xr.get(col)) > 0:
+            pf_direct = _num(xr.get(col))
+            break
+
+    if gross_direct > 0:
+        epf_w = min(gross_direct, epf_cap) if epf_cap > 0 else gross_direct
+        ee_share = round(pf_direct, 0) if pf_direct > 0 else round(epf_w * (ee_pct / 100.0), 0)
+        return float(round(gross_direct, 0)), float(round(epf_w, 0)), float(ee_share)
+
+    # Priority 2: Approved_Days * Daily Rate
+    appr_days = _num(xr.get("Approved_Days", 0))
+    daily_rate = _num(xr.get("Daily_Rate", 0)) or _num(xr.get("Base_Rate", 0))
+    if daily_rate <= 0 and w_row is not None:
+        daily_rate = _num(w_row.get("Base_Rate", 0))
+
+    if appr_days > 0 and daily_rate > 0:
+        gross_calc = round(appr_days * daily_rate, 0)
+        epf_w = min(gross_calc, epf_cap) if epf_cap > 0 else gross_calc
+        ee_share = round(epf_w * (ee_pct / 100.0), 0)
+        return float(gross_calc), float(round(epf_w, 0)), float(ee_share)
+
+    # Priority 3: Reverse-estimate from Net_Amount_Paid
+    f17_net = _num(xr.get("Net_Amount_Paid", 0))
+    gross_est = _estimate_gross_from_net(f17_net, epf_cap, ee_pct, esic_cap, esic_pct)
+    epf_w = min(gross_est, epf_cap) if epf_cap > 0 else gross_est
+    ee_share = round(epf_w * (ee_pct / 100.0), 0)
+    return float(gross_est), float(round(epf_w, 0)), float(ee_share)
 
 
 def _auto_map_uan_columns(df):
@@ -212,7 +299,7 @@ def _build_verification_excel_bytes(ecr_df, period_label):
 
 def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_role, allowed_division="All Divisions"):
     st.markdown("#### 🏛️ PF / EPF Compliance & ECR Generator")
-    st.caption("Maintain a permanently saved EPFO Active Members directory, auto-map UANs, and generate Form XVII-based ECR `.txt` and Verification Excel `.xlsx` files using exact EPFO member names.")
+    st.caption("Maintain a permanently saved EPFO Active Members directory, manage EPS eligibility, auto-map UANs, and generate Form XVII-based ECR `.txt` and Verification Excel `.xlsx` files.")
 
     w_master = load_fn("worker_master")
     tata_df = load_fn("tata_form_xvii")
@@ -231,7 +318,8 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
     else:
         for col in PF_ACTIVE_MEMBERS_COLS:
             if col not in pf_active_df.columns:
-                pf_active_df[col] = ""
+                pf_active_df[col] = "Yes" if col == "EPS_Eligible" else ""
+        pf_active_df["EPS_Eligible"] = pf_active_df["EPS_Eligible"].apply(_norm_eps_flag)
 
     saved_count = len(pf_active_df[pf_active_df["UAN"].astype(str).str.strip() != ""])
 
@@ -243,12 +331,30 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
     # ---------------- TAB 1: PERMANENT EPFO ACTIVE MEMBERS DIRECTORY ----------------
     with tab_uan:
         st.markdown("###### Upload / Update EPFO Active Members Excel or CSV")
-        st.caption("Upload your active members sheet whenever you update the EPFO portal. The full list is saved permanently to `pf_active_members`, UANs are auto-mapped to `worker_master`, and exact EPFO names are used for ECR exports.")
+        st.caption("Upload your active members sheet whenever you update the EPFO portal. Existing `EPS_Eligible` settings (`Yes`/`No`) are preserved automatically on re-upload.")
 
         if saved_count > 0:
-            with st.expander(f"📋 View Saved EPFO Active Members ({saved_count} Records)", expanded=False):
+            with st.expander(f"📋 View & Edit Saved EPFO Active Members / EPS Eligibility ({saved_count} Records)", expanded=False):
+                st.caption("Set **`EPS_Eligible`** to **`No`** for Non-EPS workers (e.g. age 58+ or post-2014 joiners above ₹15,000 joining wage). For `No`, EPS wages and EPS contribution are set to `0` and the full employer share goes to `ER_DIFF`.")
                 disp_saved = pf_active_df.sort_values(by="EPFO_Member_Name", key=lambda col: col.astype(str).str.upper()).reset_index(drop=True)
-                st.dataframe(disp_saved[PF_ACTIVE_MEMBERS_COLS], use_container_width=True, hide_index=True)
+                edited_saved = st.data_editor(
+                    disp_saved[PF_ACTIVE_MEMBERS_COLS],
+                    use_container_width=True,
+                    hide_index=True,
+                    disabled=["UAN", "EPFO_Member_Name", "Father_Name", "Mapped_Worker_ID", "Updated_At"],
+                    column_config={
+                        "EPS_Eligible": st.column_config.SelectboxColumn(
+                            "EPS Eligible",
+                            options=["Yes", "No"],
+                            required=True
+                        )
+                    },
+                    key="pf_saved_eps_editor"
+                )
+                if st.button("💾 Save EPS Eligibility Changes", type="secondary", key="btn_save_eps_flags"):
+                    if save_fn("pf_active_members", edited_saved[PF_ACTIVE_MEMBERS_COLS]):
+                        st.success("Updated EPS eligibility settings successfully.")
+                        st.rerun()
 
         up_uan = st.file_uploader("Upload Active Employees Excel / CSV", type=["xlsx", "xls", "csv"], key="pf_uan_excel_up")
         if up_uan:
@@ -263,6 +369,12 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                 st.error("Could not find **UAN** and **Name / Member Name** columns. Please check the file headers.")
                 st.dataframe(mapped_df.head(5), use_container_width=True)
                 return
+
+            existing_eps_by_uan = {
+                _clean_cell(r.get("UAN", "")): _norm_eps_flag(r.get("EPS_Eligible", "Yes"))
+                for _, r in pf_active_df.iterrows()
+                if _clean_cell(r.get("UAN", ""))
+            }
 
             active_records_by_uan = {}
             matched_updates = {}
@@ -320,6 +432,7 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                     "EPFO_Member_Name": n_val,
                     "Father_Name": f_val,
                     "Mapped_Worker_ID": mapped_wid,
+                    "EPS_Eligible": existing_eps_by_uan.get(u_val, "Yes"),
                     "Updated_At": now_ts
                 }
 
@@ -411,7 +524,6 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
             st.warning(f"No saved Form XVII data found for `{period_label}`.")
             return
 
-        # Build lookup dicts for Worker Master and Saved EPFO Active Members
         w_by_id = {str(r["Worker_ID"]).strip(): r for _, r in w_master.iterrows()}
         w_by_name = {}
         for _, r in w_master.iterrows():
@@ -420,25 +532,30 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                 w_by_name.setdefault(k, []).append(r)
 
         epfo_name_by_uan = {}
+        eps_eligible_by_uan = {}
         epfo_active_rows = []
         for _, ar in pf_active_df.iterrows():
             u_a = _clean_cell(ar.get("UAN", ""))
             n_a = _norm_name(ar.get("EPFO_Member_Name", ""))
+            e_a = _norm_eps_flag(ar.get("EPS_Eligible", "Yes"))
             if u_a and n_a:
                 epfo_name_by_uan[u_a] = n_a
+                eps_eligible_by_uan[u_a] = e_a
                 epfo_active_rows.append({"UAN": u_a, "EPFO_Member_Name": n_a})
 
-        esic_pct_dec = float(epf_cfg.get("ESIC_RATE_PCT", DEFAULT_ESIC_RATE_PCT)) / 100.0
+        esic_cap = float(epf_cfg.get("ESIC_WAGE_CEILING", DEFAULT_ESIC_WAGE_CEILING))
+        esic_pct = float(epf_cfg.get("ESIC_RATE_PCT", DEFAULT_ESIC_RATE_PCT))
+
         ecr_rows = []
         included_uans = set()
         missing_uan_count = 0
+        non_eps_count = 0
 
-        # 1. All Form XVII workers (Strictly using EPFO Active Member Name whenever UAN matches)
+        # 1. All Form XVII workers (3-tier exact Gross/PF resolution)
         for _, xr in f17_sub.iterrows():
             wid = str(xr.get("Worker_ID", "")).strip()
             w_name_17 = _norm_name(xr.get("Worker_Name", ""))
-            appr_days = float(pd.to_numeric(xr.get("Approved_Days", 0.0), errors="coerce") or 0.0)
-            f17_net = float(pd.to_numeric(xr.get("Net_Amount_Paid", 0.0), errors="coerce") or 0.0)
+            appr_days = _num(xr.get("Approved_Days", 0.0))
 
             w_row = w_by_id.get(wid)
             if w_row is None:
@@ -461,17 +578,18 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
             else:
                 member_name_final = w_name_17
 
-            denom = max(0.5, 1.0 - (ee_pct / 100.0) - esic_pct_dec)
-            gross_w = round(f17_net / denom, 0)
-            if epf_cap > 0 and gross_w > epf_cap:
-                gross_w = round((f17_net + (epf_cap * (ee_pct / 100.0))) / max(0.5, 1.0 - esic_pct_dec), 0)
-
-            epf_w = min(gross_w, epf_cap) if epf_cap > 0 else gross_w
-            eps_w = epf_w
+            gross_w, epf_w, ee_share = _resolve_gross_and_pf(xr, w_row, epf_cap, ee_pct, esic_cap, esic_pct)
             edli_w = epf_w
 
-            ee_share = round(epf_w * (ee_pct / 100.0), 0)
-            eps_contrib = round(eps_w * (DEFAULT_EPS_RATE_PCT / 100.0), 0)
+            is_eps = (eps_eligible_by_uan.get(uan_val, "Yes") == "Yes") if uan_val else True
+            if is_eps:
+                eps_w = epf_w
+                eps_contrib = round(eps_w * (DEFAULT_EPS_RATE_PCT / 100.0), 0)
+            else:
+                eps_w = 0.0
+                eps_contrib = 0.0
+                non_eps_count += 1
+
             er_diff = max(0.0, ee_share - eps_contrib)
             ncp_days = max(0, int(round(days_in_month - appr_days)))
 
@@ -513,17 +631,31 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                     included_uans.add(u_a)
                     zero_added += 1
 
-        # Sort alphabetically (A-Z) by MEMBER_NAME
         ecr_df = pd.DataFrame(ecr_rows)[PF_ECR_COLS]
         ecr_df = ecr_df.sort_values(
             by=["MEMBER_NAME", "UAN"],
             key=lambda col: col.astype(str).str.upper()
         ).reset_index(drop=True)
 
+        # Pre-export compliance checks
+        dup_uans = ecr_df[ecr_df["UAN"].astype(str).str.strip() != ""]
+        dup_uans = dup_uans[dup_uans.duplicated(subset=["UAN"], keep=False)]["UAN"].unique().tolist()
+
         if missing_uan_count > 0:
-            st.warning(f"⚠️ **{missing_uan_count} Form XVII worker(s)** are missing a `UAN`. Please upload or map the Active Members Excel in Tab 1.")
+            st.warning(f"⚠️ **{missing_uan_count} Form XVII worker(s)** have a blank `UAN`. Map them in Tab 1 before uploading to the EPFO portal.")
+        if dup_uans:
+            st.error(f"🚫 **Duplicate UAN detected in ECR:** `{', '.join(dup_uans[:10])}`. Resolve duplicate mappings in Tab 1 before filing.")
+        if non_eps_count > 0:
+            st.info(f"ℹ️ **{non_eps_count} worker(s)** marked as **Non-EPS** (`EPS_Eligible = No`): EPS wages/contribution set to `0`, full employer share routed to `ER_DIFF`.")
         if zero_added > 0:
             st.info(f"ℹ️ Added **{zero_added} remaining saved EPFO Active Member(s)** with `0 Wages` and `{days_in_month} NCP Days`, sorted alphabetically (A–Z).")
+
+        # Quick reconciliation KPIs
+        k1, k2, k3, k4 = st.columns(4)
+        k1.metric("Total ECR Members", len(ecr_df))
+        k2.metric("Total Gross Wages", f"₹{ecr_df['GROSS_WAGES'].sum():,.0f}")
+        k3.metric("Total EE Share (12%)", f"₹{ecr_df['EE_SHARE'].sum():,.0f}")
+        k4.metric("Total EPS + ER Diff", f"₹{(ecr_df['EPS_CONTRIBUTION'].sum() + ecr_df['ER_DIFF'].sum()):,.0f}")
 
         st.dataframe(ecr_df, use_container_width=True, hide_index=True)
 
