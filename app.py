@@ -23,7 +23,7 @@ from fuel_and_audit import (
     ATTENDANCE_AUDIT_COLS, FUEL_FLEET_COLS, FUEL_ISSUE_COLS,
     FUEL_STOCK_COLS, FUEL_RECOVERY_COLS, render_fuel_module
 )
-from pf_compliance import render_pf_module
+from pf_compliance import PF_ACTIVE_MEMBERS_COLS, render_pf_module
 
 st.set_page_config(
     page_title="M/s INDU SAO | Enterprise Site ERP",
@@ -86,7 +86,8 @@ def load_sheet_df(worksheet_name):
         "fuel_stock_log": FUEL_STOCK_COLS,
         "fuel_recovery_log": FUEL_RECOVERY_COLS,
         "attendance_audit_log": ATTENDANCE_AUDIT_COLS,
-        "media_store": MEDIA_STORE_COLS
+        "media_store": MEDIA_STORE_COLS,
+        "pf_active_members": PF_ACTIVE_MEMBERS_COLS
     }
     expected_cols = schema_map.get(worksheet_name, [])
 
@@ -119,7 +120,7 @@ def save_sheet_df(worksheet_name, df):
     if temp_drop:
         df_to_save = df_to_save.drop(columns=temp_drop)
 
-    for col in ["Bank_Account_No", "Contact_No", "Govt_ID_Ref", "UAN_No"]:
+    for col in ["Bank_Account_No", "Contact_No", "Govt_ID_Ref", "UAN_No", "UAN"]:
         if col in df_to_save.columns:
             df_to_save[col] = df_to_save[col].astype(str).apply(
                 lambda x: f"'{x}" if x.startswith("0") and x.isdigit() else x
