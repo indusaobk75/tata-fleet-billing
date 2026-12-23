@@ -110,13 +110,13 @@ WORKER_RATE_HISTORY_COLS = [
 ]
 
 WORKER_MASTER_COLS = [
-    "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "Division", "Designation",
+    "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "UAN_No", "Division", "Designation",
     "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
     "Bank_Account_No", "Bank_IFSC_Code", "Bank_Branch_Details", "Status", "Created_Date", "Photo_Base64"
 ]
 
 EXPORT_ROSTER_COLS = [
-    "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "Division", "Designation",
+    "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "UAN_No", "Division", "Designation",
     "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
     "Bank_Account_No", "Bank_IFSC_Code", "Bank_Branch_Details", "Status"
 ]
@@ -408,6 +408,10 @@ def auto_map_excel_columns(df):
             target = "Bank_Branch_Details"
         elif c_norm in ["status", "activestatus"]:
             target = "Status"
+        elif c_norm in ["sppassno", "sppass", "gatepass", "gatepassno", "rfid", "rfidno", "passno"]:
+            target = "SP_Pass_No"
+        elif c_norm in ["uan", "uanno", "uannumber", "pfuan", "epfuan"]:
+            target = "UAN_No"
 
         if target and target != col and target not in used_targets:
             rename_map[col] = target
@@ -897,6 +901,7 @@ def build_bulk_employee_template_excel(default_div="Fleet Operations"):
             "Father_Husband_Name": "BIRBAL MAHTO",
             "Govt_ID_Ref": "234567891234",
             "SP_Pass_No": "WS0823841468",
+            "UAN_No": "",
             "Division": "Fleet Operations",
             "Designation": "Excavator Operator (Heavy)",
             "Wage_Type": "DAILY_WAGE",
@@ -973,7 +978,7 @@ def parse_and_validate_bulk_roster_df(b_df, existing_w_df, rate_lookup, is_div_r
                 existing_by_name_only.setdefault(ename, []).append(er)
 
     compare_fields = [
-        "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "Division", "Designation",
+        "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "UAN_No", "Division", "Designation",
         "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
         "Bank_Account_No", "Bank_IFSC_Code", "Bank_Branch_Details", "Status"
     ]
@@ -1095,6 +1100,7 @@ def parse_and_validate_bulk_roster_df(b_df, existing_w_df, rate_lookup, is_div_r
                 "Father_Husband_Name": f_husb,
                 "Govt_ID_Ref": fin_gid,
                 "SP_Pass_No": sp_val,
+                "UAN_No": uan_val,
                 "Division": div_val,
                 "Designation": clean_desig,
                 "Wage_Type": w_type_val,
