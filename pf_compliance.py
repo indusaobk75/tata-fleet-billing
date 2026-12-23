@@ -17,6 +17,14 @@ DEFAULT_EPF_RATE_PCT = 12.0
 DEFAULT_ESIC_RATE_PCT = 0.75
 DEFAULT_EPS_RATE_PCT = 8.33
 
+PF_ACTIVE_MEMBERS_COLS = [
+    "UAN",
+    "EPFO_Member_Name",
+    "Father_Name",
+    "Mapped_Worker_ID",
+    "Updated_At"
+]
+
 PF_ECR_COLS = [
     "Worker_ID",
     "UAN",
@@ -204,10 +212,11 @@ def _build_verification_excel_bytes(ecr_df, period_label):
 
 def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_role, allowed_division="All Divisions"):
     st.markdown("#### 🏛️ PF / EPF Compliance & ECR Generator")
-    st.caption("Auto-map UANs from the EPFO Active Members Excel and generate Form XVII-based ECR `.txt` and Verification Excel `.xlsx` files.")
+    st.caption("Maintain a permanently saved EPFO Active Members directory, auto-map UANs, and generate Form XVII-based ECR `.txt` and Verification Excel `.xlsx` files using exact EPFO member names.")
 
     w_master = load_fn("worker_master")
     tata_df = load_fn("tata_form_xvii")
+    pf_active_df = load_fn("pf_active_members")
     epf_cfg = _get_epf_config(load_fn)
 
     if w_master is None or w_master.empty or "Worker_ID" not in w_master.columns:
@@ -217,15 +226,29 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
     if "UAN_No" not in w_master.columns:
         w_master["UAN_No"] = ""
 
+    if pf_active_df is None or pf_active_df.empty:
+        pf_active_df = pd.DataFrame(columns=PF_ACTIVE_MEMBERS_COLS)
+    else:
+        for col in PF_ACTIVE_MEMBERS_COLS:
+            if col not in pf_active_df.columns:
+                pf_active_df[col] = ""
+
+    saved_count = len(pf_active_df[pf_active_df["UAN"].astype(str).str.strip() != ""])
+
     tab_uan, tab_ecr = st.tabs([
-        "1. 📤 Active Employees Excel (UAN Auto-Map)",
+        f"1. 📤 EPFO Active Members ({saved_count} Saved)",
         "2. 📄 Form XVII → ECR (.txt) & Verification Excel (.xlsx)"
     ])
 
-    # ---------------- TAB 1: ACTIVE EMPLOYEES EXCEL UAN AUTO-MAP ----------------
+    # ---------------- TAB 1: PERMANENT EPFO ACTIVE MEMBERS DIRECTORY ----------------
     with tab_uan:
-        st.markdown("###### Upload Active Employees Excel / CSV (UAN Auto-Map)")
-        st.caption("Salutations (`MR.`, `MS.`, `MRS.`, `SMT.`, `SHRI`, `DR.`) are automatically stripped before matching names. All uploaded active members are retained in memory for Tab 2 zero-wage NCP rows.")
+        st.markdown("###### Upload / Update EPFO Active Members Excel or CSV")
+        st.caption("Upload your active members sheet whenever you update the EPFO portal. The full list is saved permanently to `pf_active_members`, UANs are auto-mapped to `worker_master`, and exact EPFO names are used for ECR exports.")
+
+        if saved_count > 0:
+            with st.expander(f"📋 View Saved EPFO Active Members ({saved_count} Records)", expanded=False):
+                disp_saved = pf_active_df.sort_values(by="EPFO_Member_Name", key=lambda col: col.astype(str).str.upper()).reset_index(drop=True)
+                st.dataframe(disp_saved[PF_ACTIVE_MEMBERS_COLS], use_container_width=True, hide_index=True)
 
         up_uan = st.file_uploader("Upload Active Employees Excel / CSV", type=["xlsx", "xls", "csv"], key="pf_uan_excel_up")
         if up_uan:
@@ -241,10 +264,11 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                 st.dataframe(mapped_df.head(5), use_container_width=True)
                 return
 
-            active_excel_records = []
+            active_records_by_uan = {}
             matched_updates = {}
             preview_rows = []
             unmatched_rows = []
+            now_ts = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
             for _, rr in mapped_df.iterrows():
                 u_val = re.sub(r"[\s\-]", "", _clean_cell(rr.get("UAN_No", "")))
@@ -255,12 +279,6 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
 
                 if not n_val or not u_val:
                     continue
-
-                active_excel_records.append({
-                    "UAN": u_val,
-                    "MEMBER_NAME": n_val,
-                    "FATHER_NAME": f_val
-                })
 
                 hit = pd.DataFrame()
                 if wid_in:
@@ -274,13 +292,16 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                         if len(f_hits) == 1:
                             hit = f_hits
 
+                mapped_wid = ""
                 if len(hit) == 1:
                     m_wid = str(hit.iloc[0]["Worker_ID"]).strip()
                     old_uan = _clean_cell(hit.iloc[0].get("UAN_No", ""))
                     matched_updates[m_wid] = u_val
+                    mapped_wid = m_wid
                     preview_rows.append({
                         "Worker_ID": m_wid,
-                        "Full_Name": str(hit.iloc[0]["Full_Name"]),
+                        "Worker_Master_Name": str(hit.iloc[0]["Full_Name"]),
+                        "EPFO_Member_Name": n_val,
                         "Old_UAN": old_uan or "Blank",
                         "New_UAN": u_val,
                         "Status": "🔄 Update" if old_uan != u_val else "✅ Match"
@@ -294,12 +315,18 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                         "Candidates": hit if not hit.empty else w_master
                     })
 
-            st.session_state["pf_active_excel_list"] = active_excel_records
+                active_records_by_uan[u_val] = {
+                    "UAN": u_val,
+                    "EPFO_Member_Name": n_val,
+                    "Father_Name": f_val,
+                    "Mapped_Worker_ID": mapped_wid,
+                    "Updated_At": now_ts
+                }
 
             manual_resolved = {}
             if unmatched_rows:
                 with st.expander(f"⚠️ {len(unmatched_rows)} Duplicate / Unmatched Employees — Map via Dropdown", expanded=True):
-                    st.caption("Select the matching Worker ID for duplicate names (or leave as Skip if the member is not in your Master Register; they can still be included in Tab 2 with 0 wages and full NCP days):")
+                    st.caption("Select the matching Worker ID for duplicate names (or leave as Skip if the member is not in your Master Register; they will still be saved in the EPFO Active Members list for zero-wage NCP rows):")
                     for idx_u, u_item in enumerate(unmatched_rows):
                         cand_df = u_item["Candidates"]
                         opt_map = {"-- Skip / Do Not Map --": ""}
@@ -316,25 +343,35 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                         chosen_wid = opt_map[sel_lbl]
                         if chosen_wid:
                             manual_resolved[chosen_wid] = u_item["UAN_No"]
+                            if u_item["UAN_No"] in active_records_by_uan:
+                                active_records_by_uan[u_item["UAN_No"]]["Mapped_Worker_ID"] = chosen_wid
 
-            all_to_save = dict(matched_updates)
-            all_to_save.update(manual_resolved)
+            all_uan_to_save = dict(matched_updates)
+            all_uan_to_save.update(manual_resolved)
 
             m1, m2, m3 = st.columns(3)
             m1.metric("Auto-Matched", len(matched_updates))
             m2.metric("Manually Mapped", len(manual_resolved))
-            m3.metric("Total in Active Excel", len(active_excel_records))
+            m3.metric("Total in Uploaded Excel", len(active_records_by_uan))
 
             if preview_rows:
-                preview_df = pd.DataFrame(preview_rows).sort_values(by="Full_Name", key=lambda col: col.str.upper()).reset_index(drop=True)
+                preview_df = pd.DataFrame(preview_rows).sort_values(by="EPFO_Member_Name", key=lambda col: col.str.upper()).reset_index(drop=True)
                 with st.expander(f"✅ Auto-Matched Preview ({len(preview_df)} Employees)", expanded=False):
                     st.dataframe(preview_df, use_container_width=True, hide_index=True)
 
-            if all_to_save:
-                if st.button(f"💾 Save {len(all_to_save)} UANs to Master Register", type="primary", use_container_width=True):
-                    upd_w = _safe_update_uan_in_master(w_master, all_to_save)
-                    if save_fn("worker_master", upd_w):
-                        st.success(f"Success! Saved UAN numbers for {len(all_to_save)} employees.")
+            if active_records_by_uan:
+                if st.button(f"💾 Save {len(active_records_by_uan)} Active Members & Map {len(all_uan_to_save)} UANs", type="primary", use_container_width=True):
+                    new_active_df = pd.DataFrame(list(active_records_by_uan.values()))[PF_ACTIVE_MEMBERS_COLS]
+                    new_active_df = new_active_df.sort_values(by="EPFO_Member_Name", key=lambda col: col.str.upper()).reset_index(drop=True)
+
+                    saved_active = save_fn("pf_active_members", new_active_df)
+                    saved_master = True
+                    if all_uan_to_save:
+                        upd_w = _safe_update_uan_in_master(w_master, all_uan_to_save)
+                        saved_master = save_fn("worker_master", upd_w)
+
+                    if saved_active and saved_master:
+                        st.success(f"Saved {len(new_active_df)} active members permanently to `pf_active_members` and updated {len(all_uan_to_save)} UAN(s) in `worker_master`.")
                         st.rerun()
 
     # ---------------- TAB 2: FORM XVII -> ECR .TXT & VERIFICATION EXCEL ----------------
@@ -349,12 +386,11 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
         with c4:
             ee_pct = st.number_input("Employee PF (%)", min_value=0.0, max_value=25.0, value=float(epf_cfg["EPF_RATE_PCT"]), step=0.25, key="pf_ecr_pct")
 
-        active_excel_list = st.session_state.get("pf_active_excel_list", [])
         include_zero_active = st.checkbox(
-            f"Include all remaining Active Excel employees with 0 Wages & full NCP Days ({len(active_excel_list)} loaded from Tab 1)",
-            value=bool(active_excel_list),
-            disabled=(len(active_excel_list) == 0),
-            help="Upload the EPFO Active Employees Excel in Tab 1 first to enable this option."
+            f"Include all remaining saved EPFO Active Members with 0 Wages & full NCP Days ({saved_count} saved in Tab 1)",
+            value=(saved_count > 0),
+            disabled=(saved_count == 0),
+            help="Upload and save the EPFO Active Members Excel once in Tab 1."
         )
 
         mo_num = list(calendar.month_name).index(sel_mo)
@@ -375,6 +411,7 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
             st.warning(f"No saved Form XVII data found for `{period_label}`.")
             return
 
+        # Build lookup dicts for Worker Master and Saved EPFO Active Members
         w_by_id = {str(r["Worker_ID"]).strip(): r for _, r in w_master.iterrows()}
         w_by_name = {}
         for _, r in w_master.iterrows():
@@ -382,12 +419,21 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
             if k:
                 w_by_name.setdefault(k, []).append(r)
 
+        epfo_name_by_uan = {}
+        epfo_active_rows = []
+        for _, ar in pf_active_df.iterrows():
+            u_a = _clean_cell(ar.get("UAN", ""))
+            n_a = _norm_name(ar.get("EPFO_Member_Name", ""))
+            if u_a and n_a:
+                epfo_name_by_uan[u_a] = n_a
+                epfo_active_rows.append({"UAN": u_a, "EPFO_Member_Name": n_a})
+
         esic_pct_dec = float(epf_cfg.get("ESIC_RATE_PCT", DEFAULT_ESIC_RATE_PCT)) / 100.0
         ecr_rows = []
         included_uans = set()
         missing_uan_count = 0
 
-        # 1. All Form XVII workers
+        # 1. All Form XVII workers (Strictly using EPFO Active Member Name whenever UAN matches)
         for _, xr in f17_sub.iterrows():
             wid = str(xr.get("Worker_ID", "")).strip()
             w_name_17 = _norm_name(xr.get("Worker_Name", ""))
@@ -407,6 +453,14 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
             else:
                 missing_uan_count += 1
 
+            # Strictly prioritize EPFO Active Member Name to prevent portal name-mismatch errors
+            if uan_val and uan_val in epfo_name_by_uan:
+                member_name_final = epfo_name_by_uan[uan_val]
+            elif w_row is not None:
+                member_name_final = _norm_name(w_row.get("Full_Name", w_name_17))
+            else:
+                member_name_final = w_name_17
+
             denom = max(0.5, 1.0 - (ee_pct / 100.0) - esic_pct_dec)
             gross_w = round(f17_net / denom, 0)
             if epf_cap > 0 and gross_w > epf_cap:
@@ -424,7 +478,7 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
             ecr_rows.append({
                 "Worker_ID": wid or "UNMAPPED",
                 "UAN": uan_val,
-                "MEMBER_NAME": _norm_name(w_row.get("Full_Name", w_name_17)) if w_row is not None else w_name_17,
+                "MEMBER_NAME": member_name_final,
                 "GROSS_WAGES": gross_w,
                 "EPF_WAGES": epf_w,
                 "EPS_WAGES": eps_w,
@@ -436,16 +490,16 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                 "REFUND": 0
             })
 
-        # 2. Append remaining EPFO Active Excel members with 0 wages & full NCP days
+        # 2. Append remaining saved EPFO Active Members with 0 wages & full NCP days
         zero_added = 0
-        if include_zero_active and active_excel_list:
-            for item in active_excel_list:
-                u_a = _clean_cell(item["UAN"])
+        if include_zero_active and epfo_active_rows:
+            for item in epfo_active_rows:
+                u_a = item["UAN"]
                 if u_a and u_a not in included_uans:
                     ecr_rows.append({
                         "Worker_ID": "EPFO-ONLY",
                         "UAN": u_a,
-                        "MEMBER_NAME": _norm_name(item["MEMBER_NAME"]),
+                        "MEMBER_NAME": item["EPFO_Member_Name"],
                         "GROSS_WAGES": 0,
                         "EPF_WAGES": 0,
                         "EPS_WAGES": 0,
@@ -459,7 +513,7 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                     included_uans.add(u_a)
                     zero_added += 1
 
-        # Sort alphabetically (A-Z) by MEMBER_NAME so 0-wage rows are integrated cleanly
+        # Sort alphabetically (A-Z) by MEMBER_NAME
         ecr_df = pd.DataFrame(ecr_rows)[PF_ECR_COLS]
         ecr_df = ecr_df.sort_values(
             by=["MEMBER_NAME", "UAN"],
@@ -467,9 +521,9 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
         ).reset_index(drop=True)
 
         if missing_uan_count > 0:
-            st.warning(f"⚠️ **{missing_uan_count} Form XVII worker(s)** are missing a `UAN`. Please upload or map the Active Employees Excel in Tab 1.")
+            st.warning(f"⚠️ **{missing_uan_count} Form XVII worker(s)** are missing a `UAN`. Please upload or map the Active Members Excel in Tab 1.")
         if zero_added > 0:
-            st.info(f"ℹ️ Added **{zero_added} remaining Active Excel employee(s)** with `0 Wages` and `{days_in_month} NCP Days`, sorted alphabetically (A–Z).")
+            st.info(f"ℹ️ Added **{zero_added} remaining saved EPFO Active Member(s)** with `0 Wages` and `{days_in_month} NCP Days`, sorted alphabetically (A–Z).")
 
         st.dataframe(ecr_df, use_container_width=True, hide_index=True)
 
