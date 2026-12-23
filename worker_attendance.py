@@ -110,13 +110,13 @@ WORKER_RATE_HISTORY_COLS = [
 ]
 
 WORKER_MASTER_COLS = [
-    "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "Division", "Designation",
+    "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "Division", "Designation",
     "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
     "Bank_Account_No", "Bank_IFSC_Code", "Bank_Branch_Details", "Status", "Created_Date", "Photo_Base64"
 ]
 
 EXPORT_ROSTER_COLS = [
-    "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "Division", "Designation",
+    "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "Division", "Designation",
     "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
     "Bank_Account_No", "Bank_IFSC_Code", "Bank_Branch_Details", "Status"
 ]
@@ -190,7 +190,7 @@ def clean_excel_cell(val):
         val = val.iloc[0] if not val.empty else ""
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return ""
-    s = str(val).strip()
+    s = str(val).strip().lstrip("'")
     if s.lower() in ["nan", "none", "null", "nat", "n/a", "-", "--"]:
         return ""
     if re.fullmatch(r"\d+\.0+", s):
@@ -384,6 +384,8 @@ def auto_map_excel_columns(df):
             target = "Father_Husband_Name"
         elif c_norm in ["govtidref", "govtid", "govtidentity", "govtidentitynumber", "idnumber", "idno", "uid", "aadhar", "aadhaar", "aadharno", "aadhaarno"]:
             target = "Govt_ID_Ref"
+        elif c_norm in ["sppassno", "sppass", "gatepass", "gatepassno", "rfid", "rfidno", "passno"]:
+            target = "SP_Pass_No"
         elif c_norm in ["division", "department", "dept", "site"]:
             target = "Division"
         elif c_norm in ["designation", "role", "post", "trade"]:
@@ -894,6 +896,7 @@ def build_bulk_employee_template_excel(default_div="Fleet Operations"):
             "Full_Name": "RAMESH KUMAR MAHTO",
             "Father_Husband_Name": "BIRBAL MAHTO",
             "Govt_ID_Ref": "234567891234",
+            "SP_Pass_No": "WS0823841468",
             "Division": "Fleet Operations",
             "Designation": "Excavator Operator (Heavy)",
             "Wage_Type": "DAILY_WAGE",
@@ -911,6 +914,7 @@ def build_bulk_employee_template_excel(default_div="Fleet Operations"):
             "Full_Name": "SONI DEVI",
             "Father_Husband_Name": "UGAN MAHTO",
             "Govt_ID_Ref": "345678912345",
+            "SP_Pass_No": "",
             "Division": "Civil Construction",
             "Designation": "Civil Construction Helper",
             "Wage_Type": "DAILY_WAGE",
@@ -969,7 +973,7 @@ def parse_and_validate_bulk_roster_df(b_df, existing_w_df, rate_lookup, is_div_r
                 existing_by_name_only.setdefault(ename, []).append(er)
 
     compare_fields = [
-        "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "Division", "Designation",
+        "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "Division", "Designation",
         "Wage_Type", "Skill_Category", "Base_Rate", "Week_Off_Day", "Contact_No",
         "Bank_Account_No", "Bank_IFSC_Code", "Bank_Branch_Details", "Status"
     ]
@@ -1062,6 +1066,10 @@ def parse_and_validate_bulk_roster_df(b_df, existing_w_df, rate_lookup, is_div_r
         if not f_husb and matched_existing is not None:
             f_husb = clean_excel_cell(matched_existing.get("Father_Husband_Name", ""))
 
+        sp_val = clean_excel_cell(b_row.get("SP_Pass_No", "")).upper()
+        if not sp_val and matched_existing is not None:
+            sp_val = clean_excel_cell(matched_existing.get("SP_Pass_No", "")).upper()
+
         stat_val = clean_excel_cell(b_row.get("Status", "")).upper()
         if stat_val not in ["ACTIVE", "INACTIVE"]:
             stat_val = clean_excel_cell(matched_existing.get("Status", "ACTIVE")).upper() if matched_existing is not None else "ACTIVE"
@@ -1086,6 +1094,7 @@ def parse_and_validate_bulk_roster_df(b_df, existing_w_df, rate_lookup, is_div_r
                 "Full_Name": fname_chk,
                 "Father_Husband_Name": f_husb,
                 "Govt_ID_Ref": fin_gid,
+                "SP_Pass_No": sp_val,
                 "Division": div_val,
                 "Designation": clean_desig,
                 "Wage_Type": w_type_val,
@@ -1133,6 +1142,7 @@ def parse_and_validate_bulk_roster_df(b_df, existing_w_df, rate_lookup, is_div_r
                 "Full_Name": fname_chk,
                 "Father_Husband_Name": f_husb,
                 "Govt_ID_Ref": fin_gid,
+                "SP_Pass_No": sp_val,
                 "Division": div_val,
                 "Designation": clean_desig,
                 "Wage_Type": w_type_val,
@@ -1766,7 +1776,7 @@ def compute_monthly_payroll_and_advances(
     return results_for_target
 
 
-# ----------------- PDF GENERATORS (BANK LETTER, 8-UP ID CARDS, BRIEF 3-UP SALARY SLIPS) -----------------
+# ----------------- PDF GENERATORS (BANK LETTER, 8-UP ID CARDS, BRIEF 3-UP SALARY SLIPS, NOC) -----------------
 def generate_bank_authority_letter_pdf(bank_batch_type, records_list, cheque_no, cheque_date, letterhead_fn, letter_subtitle="SUB: Transfer of payment from our account to below A/C"):
     records_list = sorted(records_list, key=lambda x: str(x.get("NAME", "")).strip().upper())
 
@@ -2161,6 +2171,94 @@ def generate_compact_salary_slips_pdf(slip_records, wage_period_label, logo_fn, 
     return bytes(pdf.output())
 
 
+def generate_noc_letter_pdf(emp_row, ref_no, issue_date_str, sp_pass_no, letterhead_fn, custom_remarks=""):
+    pdf = FPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=False)
+    pdf.add_page()
+    letterhead_fn(pdf)
+
+    left_m = 16.0
+    right_m = 16.0
+    usable_w = 210.0 - left_m - right_m  # 178 mm
+    pdf.set_left_margin(left_m)
+    pdf.set_right_margin(right_m)
+    pdf.set_xy(left_m, 60.0)
+
+    # Reference No
+    pdf.set_font("Helvetica", "B", 10.5)
+    pdf.cell(120, 6.0, _pdf_safe_str(f"Reference no- {ref_no}"), ln=True)
+    pdf.ln(3.0)
+
+    # Recipient Block + Date on Right
+    y_to = pdf.get_y()
+    pdf.set_xy(left_m, y_to)
+    pdf.set_font("Helvetica", "B", 10.5)
+    pdf.cell(110, 5.5, "To,", ln=False)
+    pdf.cell(68, 5.5, _pdf_safe_str(f"Date: {issue_date_str}"), align="R", ln=True)
+
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.5, "The Sr. Manager, HRM", ln=True)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.5, "Tata Steel Ltd.", ln=True)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.5, "West Bokaro Division", ln=True)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.5, "Ghatotand", ln=True)
+
+    pdf.ln(8.0)
+
+    # Subject
+    pdf.set_font("Helvetica", "BU", 11.0)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 6.5, "Subject - NOC for Transferring of worker's RFID card & Gatepass", ln=True)
+
+    pdf.ln(6.0)
+
+    # Salutation & Body
+    w_name = _pdf_safe_str(str(emp_row.get("Full_Name", "")).strip().title())
+    w_desig = _pdf_safe_str(str(emp_row.get("Designation", "Worker")).strip())
+    sp_no = _pdf_safe_str(str(sp_pass_no or "N/A").strip().upper())
+
+    pdf.set_font("Helvetica", "", 11.0)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 6.0, "Dear Sir,", ln=True)
+    pdf.ln(3.0)
+
+    body_text = (
+        f"This letter is to certify that {w_name} has been working with us as {w_desig}. "
+        f"His/Her SP pass no. is {sp_no}. The company has benefited from his/her presence "
+        f"at the mentioned designation. We at M/s INDU SAO have completely No Objection "
+        f"upon him/her if he/she joins any other organization. This NOC is issued as per "
+        f"the request of the employee and in case of any query, feel free to contact us."
+    )
+    if custom_remarks:
+        body_text += f" {custom_remarks}"
+
+    pdf.set_x(left_m)
+    pdf.multi_cell(usable_w, 6.8, _pdf_safe_str(body_text))
+
+    pdf.ln(14.0)
+
+    # Closing Signature Block
+    pdf.set_font("Helvetica", "B", 11.0)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.5, "Yours Sincerely,", ln=True)
+    pdf.ln(2.5)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.5, "M/s INDU SAO", ln=True)
+    pdf.ln(16.0)
+    pdf.set_x(left_m)
+    pdf.cell(usable_w, 5.5, "Proprietor", ln=True)
+
+    # Bottom Accent Bars
+    pdf.set_fill_color(244, 180, 0)
+    pdf.rect(0, 288, 210, 2.5, style="F")
+    pdf.set_fill_color(56, 163, 241)
+    pdf.rect(0, 290.5, 210, 6.5, style="F")
+
+    return bytes(pdf.output())
+
+
 # ----------------- MULTI-DIVISION FILTER HELPER -----------------
 def filter_workers_by_allowed_division(df, allowed_division):
     if df is None or df.empty or "Division" not in df.columns:
@@ -2216,6 +2314,7 @@ def render_attendance_module(
                         w_name = st.text_input("Full Official Name", key="enrol_name").strip()
                         w_father = st.text_input("Father's / Husband's Name", placeholder="Distinguishes duplicate names in Form XVI/XVII", key="enrol_father").strip()
                         w_ref = st.text_input("12-Digit Govt Identity Number (Unique)", placeholder="e.g. 234567891234", key="enrol_ref").strip()
+                        w_sp_pass = st.text_input("SP Pass / Gatepass No. (Optional)", placeholder="e.g. WS0823841468", key="enrol_sp_pass").strip().upper()
                     with c_np2:
                         w_photo_file = st.file_uploader("Passport Photo (Optional)", type=["jpg", "jpeg", "png"], key="enrol_photo")
                         if w_photo_file:
@@ -2295,6 +2394,7 @@ def render_attendance_module(
                             new_row = {
                                 "Worker_ID": fresh_wid, "Full_Name": w_name,
                                 "Father_Husband_Name": w_father, "Govt_ID_Ref": cleaned_fields["Govt_ID_Ref"],
+                                "SP_Pass_No": w_sp_pass,
                                 "Division": final_div, "Designation": final_role, "Wage_Type": w_wage_type,
                                 "Skill_Category": w_skill_cat, "Base_Rate": w_rate, "Week_Off_Day": w_week_off,
                                 "Contact_No": cleaned_fields["Contact_No"], "Bank_Account_No": cleaned_fields["Bank_Account_No"],
@@ -2375,7 +2475,7 @@ def render_attendance_module(
                     chosen_new_rows = []
                     if new_rows:
                         st.markdown("###### ➕ Review New Employees to Add (Uncheck any row to skip)")
-                        new_table_df = pd.DataFrame(new_rows)[["Add", "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "Division", "Designation", "Base_Rate", "Contact_No", "Bank_Account_No"]]
+                        new_table_df = pd.DataFrame(new_rows)[["Add", "Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "Division", "Designation", "Base_Rate", "Contact_No", "Bank_Account_No"]]
                         edited_new_tbl = st.data_editor(
                             new_table_df,
                             use_container_width=True,
@@ -2559,7 +2659,7 @@ def render_attendance_module(
                         st.success(f"Saved! EPF Cap: ₹{new_epf_cap:,.0f} ({new_epf_pct:g}%) | ESIC Cap: ₹{new_esic_cap:,.0f} ({new_esic_pct:g}%).")
                         st.rerun()
 
-    # 3. EMPLOYEE MASTER REGISTER, DUPLICATE CLEANUP WORKBENCH & OPEN PROFILE (WITH W.E.F. RATE DATE)
+    # 3. EMPLOYEE MASTER REGISTER, DUPLICATE CLEANUP WORKBENCH & OPEN PROFILE (WITH NOC GENERATOR & W.E.F. RATE DATE)
     elif current_view == "📋 Employee Master Register":
         w_table_full = load_fn("worker_master")
         w_table = filter_workers_by_allowed_division(w_table_full, allowed_division if is_div_restricted else "All Divisions")
@@ -2589,6 +2689,7 @@ def render_attendance_module(
             emp_name = clean_excel_cell(emp.get("Full_Name", ""))
             emp_father = clean_excel_cell(emp.get("Father_Husband_Name", ""))
             emp_ref = clean_excel_cell(emp.get("Govt_ID_Ref", ""))
+            emp_sp_pass = clean_excel_cell(emp.get("SP_Pass_No", "")).upper()
             emp_div = clean_excel_cell(emp.get("Division", "Civil Construction")) or "Civil Construction"
             emp_role = clean_excel_cell(emp.get("Designation", ""))
             emp_wage_type = clean_excel_cell(emp.get("Wage_Type", "DAILY_WAGE")) or "DAILY_WAGE"
@@ -2638,6 +2739,8 @@ def render_attendance_module(
                     st.markdown(f"### {emp_name} (`{target_wid}`)")
                     st.markdown(f"**Department:** {emp_div}{f_disp}  |  **Role:** {emp_role}")
                     st.markdown(f"**Category:** `{emp_skill}` ({emp_wage_type})  |  **Rate:** **₹{emp_rate:,.0f}**  |  **Off:** `{emp_wo}`  |  **Status:** `{emp_status}`")
+                    if emp_sp_pass:
+                        st.markdown(f"**SP Pass / Gatepass No.:** `{emp_sp_pass}`")
 
                 with p_c2:
                     st.markdown("###### 🏦 Bank Account Mapping")
@@ -2655,6 +2758,7 @@ def render_attendance_module(
                         ed_name = st.text_input("Full Official Name", value=emp_name).strip()
                         ed_father = st.text_input("Father's / Husband's Name", value=emp_father).strip()
                         ed_ref = st.text_input("12-Digit Govt Identity Number (Unique)", value=emp_ref).strip()
+                        ed_sp_pass = st.text_input("SP Pass / Gatepass No.", value=emp_sp_pass).strip().upper()
                         ed_contact = st.text_input("Contact Mobile No (10 Digits • Unique)", value=emp_contact).strip()
                     with ed_c2:
                         ed_div = st.selectbox("Department / Division (Transfer Anytime)", all_edit_divs, index=all_edit_divs.index(emp_div) if emp_div in all_edit_divs else 0, disabled=(is_div_restricted and len(all_edit_divs) == 1))
@@ -2698,6 +2802,7 @@ def render_attendance_module(
                                     "Full_Name": ed_name,
                                     "Father_Husband_Name": ed_father,
                                     "Govt_ID_Ref": cleaned_ed["Govt_ID_Ref"],
+                                    "SP_Pass_No": ed_sp_pass,
                                     "Contact_No": cleaned_ed["Contact_No"],
                                     "Division": ed_div,
                                     "Designation": ed_role,
@@ -2739,6 +2844,58 @@ def render_attendance_module(
                                         save_fn("worker_advances", adv_all[adv_all["Worker_ID"].astype(str) != target_wid][ADVANCE_LOG_COLS])
                                 st.session_state.selected_worker_card_id = None
                                 st.rerun()
+
+            with st.expander("📄 Generate NOC Letter (RFID / Gatepass Transfer)", expanded=False):
+                st.caption("Agar SP Pass No. Master Register mein nahi hai toh yahan daalna zaroori hoga. NOC issue hote hi employee automatic INACTIVE ho jayega.")
+                noc_c1, noc_c2, noc_c3, noc_c4 = st.columns([1.1, 1.0, 1.1, 1.1])
+                with noc_c1:
+                    noc_ref = st.text_input("Reference No.", value=f"ID/51/2026-28/{target_wid.replace('IS-', '')}", key=f"noc_ref_{target_wid}").strip()
+                with noc_c2:
+                    noc_dt = st.date_input("Issue Date", value=datetime.date.today(), format="DD/MM/YYYY", key=f"noc_dt_{target_wid}").strftime("%d/%m/%Y")
+                with noc_c3:
+                    noc_desig = st.text_input("Designation on NOC", value=emp_role, key=f"noc_desig_{target_wid}").strip()
+                with noc_c4:
+                    noc_sp = st.text_input("SP Pass / Gatepass No. *", value=emp_sp_pass, placeholder="Required, e.g. WS0823841468", key=f"noc_sp_{target_wid}").strip().upper()
+
+                noc_rem = st.text_input("Additional Remarks (Optional)", placeholder="Leave blank for standard wording...", key=f"noc_rem_{target_wid}").strip()
+
+                if not noc_sp:
+                    st.warning("⚠️ NOC generate karne ke liye upar **SP Pass / Gatepass No.** bharna zaroori hai.")
+                elif FPDF_AVAILABLE:
+                    if st.button(f"📄 Prepare NOC & Mark {emp_name} INACTIVE", type="primary", use_container_width=True, key=f"btn_prep_noc_{target_wid}"):
+                        emp_for_noc = dict(emp)
+                        emp_for_noc["Designation"] = noc_desig or emp_role
+                        noc_pdf_bytes = generate_noc_letter_pdf(emp_for_noc, noc_ref, noc_dt, noc_sp, letterhead_fn, noc_rem)
+
+                        w_table_upd = safe_update_df_rows(
+                            w_table_full,
+                            w_table_full["Worker_ID"].astype(str) == target_wid,
+                            {
+                                "SP_Pass_No": noc_sp,
+                                "Status": "INACTIVE"
+                            }
+                        )
+                        if save_fn("worker_master", w_table_upd[WORKER_MASTER_COLS]):
+                            log_attendance_activity(
+                                load_fn, save_fn,
+                                datetime.date.today().strftime("%Y-%m-%d"),
+                                f"{user_display_name} ({current_user})",
+                                "NOC_ISSUED_INACTIVE",
+                                f"Issued NOC ({noc_ref}) | SP Pass: {noc_sp} | Marked {target_wid} INACTIVE"
+                            )
+                            st.session_state[f"ready_noc_pdf_{target_wid}"] = noc_pdf_bytes
+                            st.success(f"✅ NOC ready! **{emp_name} ({target_wid})** ko `SP_Pass_No: {noc_sp}` ke saath **INACTIVE** mark kar diya gaya hai.")
+
+                    if st.session_state.get(f"ready_noc_pdf_{target_wid}"):
+                        st.download_button(
+                            label=f"📥 Download NOC PDF ({emp_name})",
+                            data=st.session_state[f"ready_noc_pdf_{target_wid}"],
+                            file_name=f"NOC_{target_wid}_{emp_name.replace(' ', '_')}.pdf",
+                            mime="application/pdf",
+                            type="primary",
+                            use_container_width=True,
+                            key=f"btn_dl_noc_{target_wid}"
+                        )
 
             today_dt = datetime.date.today()
             snaps_cache = {ym_k: load_locked_snapshots_for_period(load_fn, ym_k) for ym_k in locked_periods_map.keys()}
@@ -2925,7 +3082,7 @@ def render_attendance_module(
             act_c1, act_c2 = st.columns([1.25, 1.35], gap="medium")
             with act_c1:
                 with st.container(border=True):
-                    st.markdown("###### 🔍 Open Profile (Edit / Shift Dept / Photo / PPE)")
+                    st.markdown("###### 🔍 Open Profile (Edit / Shift Dept / Photo / PPE / NOC)")
                     emp_choices = {
                         f"{r['Worker_ID']} — {r['Full_Name']}" + (f" (S/o W/o {r['Father_Husband_Name']})" if str(r.get("Father_Husband_Name", "")).strip() else f" ({r['Designation']})"): str(r["Worker_ID"])
                         for _, r in disp_table.iterrows()
@@ -2963,7 +3120,7 @@ def render_attendance_module(
             disp_table_view = disp_table.copy()
             disp_table_view["Photo"] = disp_table_view["Photo_Base64"].apply(lambda x: "✅" if str(x).strip() else "—")
             disp_table_view["Week_Off_Day"] = disp_table_view["Week_Off_Day"].apply(normalize_week_off)
-            req_cols = ["Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "Photo", "Division", "Designation", "Base_Rate", "Contact_No", "Bank_Account_No", "Status"]
+            req_cols = ["Worker_ID", "Full_Name", "Father_Husband_Name", "Govt_ID_Ref", "SP_Pass_No", "Photo", "Division", "Designation", "Base_Rate", "Contact_No", "Bank_Account_No", "Status"]
             st.dataframe(disp_table_view[[c for c in req_cols if c in disp_table_view.columns]], use_container_width=True, hide_index=True)
 
             if not disp_table.empty:
