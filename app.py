@@ -23,6 +23,7 @@ from fuel_and_audit import (
     ATTENDANCE_AUDIT_COLS, FUEL_FLEET_COLS, FUEL_ISSUE_COLS,
     FUEL_STOCK_COLS, FUEL_RECOVERY_COLS, render_fuel_module
 )
+from pf_compliance import render_pf_module
 
 st.set_page_config(
     page_title="M/s INDU SAO | Enterprise Site ERP",
@@ -118,13 +119,15 @@ def save_sheet_df(worksheet_name, df):
     if temp_drop:
         df_to_save = df_to_save.drop(columns=temp_drop)
 
+    for col in ["Bank_Account_No", "Contact_No", "Govt_ID_Ref", "UAN_No"]:
+        if col in df_to_save.columns:
+            df_to_save[col] = df_to_save[col].astype(str).apply(
+                lambda x: f"'{x}" if x.startswith("0") and x.isdigit() else x
+            )
+
     prepared_values = [[str(c) for c in df_to_save.columns.tolist()]]
     for row in df_to_save.values.tolist():
         prepared_values.append([str(c).strip() if pd.notna(c) and c is not None else "" for c in row])
-        
-    for col in ["Bank_Account_No", "Contact_No", "Govt_ID_Ref"]:
-        if col in df.columns:
-            df[col] = df[col].astype(str).apply(lambda x: f"'{x}" if x.startswith("0") and x.isdigit() else x)
 
     for attempt in range(3):
         try:
@@ -283,6 +286,8 @@ TAB_REGISTRY = {
     "Advance & Expense Register": "Attendance",
     "Monthly Wages & Payout Summary": "Attendance",
 
+    "🏛️ PF & EPF Compliance": "PF",
+
     "Daily Logsheet Entry": "Billing",
     "Monthly Statement & Abstract": "Billing",
     "Locked RA Bills Repository": "Billing",
@@ -304,6 +309,8 @@ TAB_DISPLAY_LABELS = {
     "🦺 PPE & Safety Gear Issue": "Worker Attendance → PPE & Safety Gear Issue",
     "Advance & Expense Register": "Worker Attendance → Advance & Expenses",
     "Monthly Wages & Payout Summary": "Worker Attendance → Wages, Slips & Bank Letters",
+
+    "🏛️ PF & EPF Compliance": "PF & EPF Compliance → UAN Auto-Map & ECR Generator",
 
     "Daily Logsheet Entry": "Tata Steel Billing → Daily Logsheet Entry",
     "Monthly Statement & Abstract": "Tata Steel Billing → Monthly Abstract",
@@ -329,6 +336,12 @@ WORKSPACES_TREE = [
             ("PPE & Safety Gear Issue", "🦺 PPE & Safety Gear Issue"),
             ("Advance & Expenses", "Advance & Expense Register"),
             ("Wages, Slips & Bank Letters", "Monthly Wages & Payout Summary")
+        ]
+    },
+    {
+        "id": "PF", "icon": "🏛️", "title": "PF & EPF Compliance",
+        "submenus": [
+            ("UAN Auto-Map & ECR", "🏛️ PF & EPF Compliance")
         ]
     },
     {
@@ -506,7 +519,13 @@ div_badge = f" • {raw_div_disp}" if raw_div_disp != "All Divisions" else ""
 
 h1, h2, h3 = st.columns([2.8, 1.5, 0.8], gap="small")
 with h1:
-    ws_map = {"Attendance": "Worker Attendance", "Billing": "Tata Steel Billing", "Fuel": "Site Fuel Record", "Admin": "Administration"}
+    ws_map = {
+        "Attendance": "Worker Attendance",
+        "PF": "PF & EPF Compliance",
+        "Billing": "Tata Steel Billing",
+        "Fuel": "Site Fuel Record",
+        "Admin": "Administration"
+    }
     crumb_ws = ws_map.get(st.session_state.active_workspace, "Workspace")
     crumb_sub = st.session_state.active_subtab or "Access Pending"
     st.markdown(f"<div style='display: flex; align-items: center; gap: 8px; height: 34px;'><span style='font-size: 0.84rem; color: #64748b;'>{crumb_ws}</span><span style='color: #cbd5e1;'>/</span><span style='font-size: 0.86rem; color: #0f172a; font-weight: 600;'>{crumb_sub}</span></div>", unsafe_allow_html=True)
@@ -541,6 +560,12 @@ if mod_type == "Attendance":
         draw_indu_sao_letterhead, build_exact_indu_sao_oval_logo_stream,
         allowed_division=st.session_state.allowed_division,
         load_media_fn=load_media_photo, save_media_fn=save_media_photo
+    )
+elif mod_type == "PF":
+    render_pf_module(
+        load_sheet_df, save_sheet_df,
+        st.session_state.current_user, user_display_name, st.session_state.current_role,
+        allowed_division=st.session_state.allowed_division
     )
 elif mod_type == "Billing":
     render_billing_module(current_view, load_sheet_df, save_sheet_df)
