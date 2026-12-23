@@ -49,12 +49,18 @@ def _clean_cell(val):
     return s
 
 
+def _strip_salutation(name_str):
+    s = re.sub(r"\s+", " ", _clean_cell(name_str).upper()).strip()
+    s = re.sub(r"^(MR|MRS|MS|MISS|SMT|SHRI|SRI|DR)\.?\s+", "", s).strip()
+    return s
+
+
 def _norm_name(val):
-    return re.sub(r"\s+", " ", _clean_cell(val).upper())
+    return _strip_salutation(val)
 
 
 def _collapse_name(val):
-    return re.sub(r"[^A-Z0-9]", "", _norm_name(val))
+    return re.sub(r"[^A-Z0-9]", "", _strip_salutation(val))
 
 
 def _get_epf_config(load_fn):
@@ -102,7 +108,6 @@ def _auto_map_uan_columns(df):
 
 
 def _safe_update_uan_in_master(w_df, uan_updates_dict):
-    """uan_updates_dict: {Worker_ID: UAN_No}"""
     w_df = w_df.copy()
     if "UAN_No" not in w_df.columns:
         w_df["UAN_No"] = ""
@@ -173,9 +178,8 @@ def _build_verification_excel_bytes(ecr_df, period_label):
 
         tot_row = last_row + 1
         ws.cell(row=tot_row, column=1, value="TOTAL").font = tot_font
-        ws.cell(row=tot_row, column=1).fill = tot_fill
-        ws.cell(row=tot_row, column=2).fill = tot_fill
-        ws.cell(row=tot_row, column=3).fill = tot_fill
+        for c_idx in [1, 2, 3]:
+            ws.cell(row=tot_row, column=c_idx).fill = tot_fill
         for c_idx in range(1, len(PF_ECR_COLS) + 1):
             ws.cell(row=tot_row, column=c_idx).border = border
             if c_idx in num_cols:
@@ -199,7 +203,7 @@ def _build_verification_excel_bytes(ecr_df, period_label):
 
 def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_role, allowed_division="All Divisions"):
     st.markdown("#### 🏛️ PF / EPF Compliance & ECR Generator")
-    st.caption("Active Employees Excel se UAN Auto-Map karein aur Form XVII se direct EPFO ECR `.txt` + Verification Excel `.xlsx` generate karein.")
+    st.caption("Active Employees Excel se UAN Auto-Map karein (MR./MS./MRS. automatic ignore hota hai) aur Form XVII se EPFO ECR `.txt` + Verification Excel `.xlsx` generate karein.")
 
     w_master = load_fn("worker_master")
     tata_df = load_fn("tata_form_xvii")
@@ -220,7 +224,7 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
     # ---------------- TAB 1: ACTIVE EMPLOYEES EXCEL UAN AUTO-MAP ----------------
     with tab_uan:
         st.markdown("###### Active Employees Excel / CSV Upload karein (UAN Auto-Map)")
-        st.caption("Jab bhi naya active employee Excel aaye, yahan upload karein. System `UAN`, `Name`, aur `Father/Husband Name` ko auto-detect karke `worker_master` mein update kar dega.")
+        st.caption("`MR.` / `MS.` / `MRS.` / `SMT.` / `SHRI` automatic hatakar naam match kiya jata hai. Saari active list Tab 2 mein 0-wage NCP rows ke liye bhi remember hoti hai.")
 
         up_uan = st.file_uploader("Upload Active Employees Excel / CSV", type=["xlsx", "xls", "csv"], key="pf_uan_excel_up")
         if up_uan:
@@ -236,18 +240,27 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                 st.dataframe(mapped_df.head(5), use_container_width=True)
                 return
 
+            # Store full EPFO active list in session so Tab 2 can include missing members with 0 wages & full NCP
+            active_excel_records = []
             matched_updates = {}
             preview_rows = []
             unmatched_rows = []
 
             for _, rr in mapped_df.iterrows():
                 u_val = re.sub(r"[\s\-]", "", _clean_cell(rr.get("UAN_No", "")))
-                n_val = _norm_name(rr.get("Full_Name", ""))
+                raw_excel_name = _clean_cell(rr.get("Full_Name", "")).upper()
+                n_val = _norm_name(raw_excel_name)
                 f_val = _norm_name(rr.get("Father_Husband_Name", ""))
                 wid_in = _clean_cell(rr.get("Worker_ID", "")).upper()
 
                 if not n_val or not u_val:
                     continue
+
+                active_excel_records.append({
+                    "UAN": u_val,
+                    "MEMBER_NAME": n_val,
+                    "FATHER_NAME": f_val
+                })
 
                 hit = pd.DataFrame()
                 if wid_in:
@@ -274,27 +287,54 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                     })
                 else:
                     unmatched_rows.append({
-                        "Name_in_Excel": n_val,
+                        "Name_in_Excel": raw_excel_name,
+                        "Clean_Name": n_val,
                         "Father_Name": f_val,
-                        "UAN_No": u_val
+                        "UAN_No": u_val,
+                        "Candidates": hit if not hit.empty else w_master
                     })
+
+            st.session_state["pf_active_excel_list"] = active_excel_records
+
+            manual_resolved = {}
+            if unmatched_rows:
+                with st.expander(f"⚠️ {len(unmatched_rows)} Duplicate / Unmatched Employees — Dropdown se Map Karein", expanded=True):
+                    st.caption("Same naam wale employees (jaise 2 Soni Devi) ke liye sahi Worker ID chunein, ya agar woh aapke Master Register mein nahi hain toh Skip chhod dein (Tab 2 mein woh 0-wage NCP ke saath include ho sakte hain):")
+                    for idx_u, u_item in enumerate(unmatched_rows):
+                        cand_df = u_item["Candidates"]
+                        opt_map = {"-- Skip / Do Not Map --": ""}
+                        for _, cw in cand_df.sort_values(by="Full_Name").iterrows():
+                            f_txt = f" | S/o W/o: {cw['Father_Husband_Name']}" if str(cw.get("Father_Husband_Name", "")).strip() else ""
+                            ac_txt = f" | A/C: ...{str(cw.get('Bank_Account_No', ''))[-4:]}" if str(cw.get("Bank_Account_No", "")).strip() else ""
+                            opt_map[f"{cw['Worker_ID']} — {cw['Full_Name']}{f_txt}{ac_txt}"] = str(cw["Worker_ID"]).strip()
+
+                        sel_lbl = st.selectbox(
+                            f"Excel: **{u_item['Name_in_Excel']}** | UAN: `{u_item['UAN_No']}`",
+                            options=list(opt_map.keys()),
+                            key=f"pf_unmatched_sel_{idx_u}_{u_item['UAN_No']}"
+                        )
+                        chosen_wid = opt_map[sel_lbl]
+                        if chosen_wid:
+                            manual_resolved[chosen_wid] = u_item["UAN_No"]
+
+            all_to_save = dict(matched_updates)
+            all_to_save.update(manual_resolved)
 
             m1, m2, m3 = st.columns(3)
             m1.metric("Auto-Matched", len(matched_updates))
-            m2.metric("To Update (New/Changed)", len([x for x in preview_rows if x["Status"].startswith("🔄")]))
-            m3.metric("Unmatched Rows", len(unmatched_rows))
+            m2.metric("Manually Selected", len(manual_resolved))
+            m3.metric("Total in Active Excel", len(active_excel_records))
 
             if preview_rows:
-                st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
-                if st.button(f"💾 Save {len(matched_updates)} UANs to Master Register", type="primary", use_container_width=True):
-                    upd_w = _safe_update_uan_in_master(w_master, matched_updates)
-                    if save_fn("worker_master", upd_w):
-                        st.success(f"Done! {len(matched_updates)} employees ke UAN auto-map aur save ho gaye.")
-                        st.rerun()
+                with st.expander(f"✅ Auto-Matched Preview ({len(preview_rows)} Employees)", expanded=False):
+                    st.dataframe(pd.DataFrame(preview_rows), use_container_width=True, hide_index=True)
 
-            if unmatched_rows:
-                with st.expander(f"⚠️ {len(unmatched_rows)} Unmatched Employees Dekhein", expanded=True):
-                    st.dataframe(pd.DataFrame(unmatched_rows), use_container_width=True, hide_index=True)
+            if all_to_save:
+                if st.button(f"💾 Save {len(all_to_save)} UANs to Master Register", type="primary", use_container_width=True):
+                    upd_w = _safe_update_uan_in_master(w_master, all_to_save)
+                    if save_fn("worker_master", upd_w):
+                        st.success(f"Done! {len(all_to_save)} employees ke UAN auto-map aur save ho gaye.")
+                        st.rerun()
 
     # ---------------- TAB 2: FORM XVII -> ECR .TXT & VERIFICATION EXCEL ----------------
     with tab_ecr:
@@ -307,6 +347,14 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
             epf_cap = st.number_input("EPF/EPS Wage Cap (₹)", min_value=0.0, value=float(epf_cfg["EPF_WAGE_CEILING"]), step=1000.0, key="pf_ecr_cap")
         with c4:
             ee_pct = st.number_input("Employee PF (%)", min_value=0.0, max_value=25.0, value=float(epf_cfg["EPF_RATE_PCT"]), step=0.25, key="pf_ecr_pct")
+
+        active_excel_list = st.session_state.get("pf_active_excel_list", [])
+        include_zero_active = st.checkbox(
+            f"Include ALL remaining Active Excel employees with 0 Wages & full NCP Days ({len(active_excel_list)} loaded from Tab 1)",
+            value=bool(active_excel_list),
+            disabled=(len(active_excel_list) == 0),
+            help="Pehle Tab 1 mein EPFO Active Employees Excel upload karein."
+        )
 
         mo_num = list(calendar.month_name).index(sel_mo)
         target_ym = f"{sel_yr}-{mo_num:02d}"
@@ -334,8 +382,10 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                 w_by_name.setdefault(k, []).append(r)
 
         ecr_rows = []
+        included_uans = set()
         missing_uan_count = 0
 
+        # 1. All Form XVII workers
         for _, xr in f17_sub.iterrows():
             wid = str(xr.get("Worker_ID", "")).strip()
             w_name_17 = _norm_name(xr.get("Worker_Name", ""))
@@ -350,10 +400,11 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                     wid = str(w_row["Worker_ID"]).strip()
 
             uan_val = _clean_cell(w_row.get("UAN_No", "")) if w_row is not None else ""
-            if not uan_val:
+            if uan_val:
+                included_uans.add(uan_val)
+            else:
                 missing_uan_count += 1
 
-            # Estimate gross from Form XVII Net (standard ~12.75% EE deduction)
             denom = max(0.5, 1.0 - (ee_pct / 100.0) - 0.0075)
             gross_w = round(f17_net / denom, 0)
             if epf_cap > 0 and gross_w > epf_cap:
@@ -383,10 +434,35 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
                 "REFUND": 0
             })
 
+        # 2. Append remaining EPFO Active Excel members with 0 wages & full NCP days
+        zero_added = 0
+        if include_zero_active and active_excel_list:
+            for item in active_excel_list:
+                u_a = _clean_cell(item["UAN"])
+                if u_a and u_a not in included_uans:
+                    ecr_rows.append({
+                        "Worker_ID": "EPFO-ONLY",
+                        "UAN": u_a,
+                        "MEMBER_NAME": _norm_name(item["MEMBER_NAME"]),
+                        "GROSS_WAGES": 0,
+                        "EPF_WAGES": 0,
+                        "EPS_WAGES": 0,
+                        "EDLI_WAGES": 0,
+                        "EE_SHARE": 0,
+                        "EPS_CONTRIBUTION": 0,
+                        "ER_DIFF": 0,
+                        "NCP_DAYS": days_in_month,
+                        "REFUND": 0
+                    })
+                    included_uans.add(u_a)
+                    zero_added += 1
+
         ecr_df = pd.DataFrame(ecr_rows)[PF_ECR_COLS]
 
         if missing_uan_count > 0:
-            st.warning(f"⚠️ **{missing_uan_count} workers** ka `UAN` missing hai — Tab 1 mein Active Employees Excel upload karein ya neeche table mein check karein.")
+            st.warning(f"⚠️ **{missing_uan_count} Form XVII workers** ka `UAN` missing hai — Tab 1 mein Active Employees Excel upload/map karein.")
+        if zero_added > 0:
+            st.info(f"ℹ️ **{zero_added} extra Active Excel employees** ko `0 Wages` aur `{days_in_month} NCP Days` ke saath ECR mein include kar diya gaya hai.")
 
         st.dataframe(ecr_df, use_container_width=True, hide_index=True)
 
@@ -394,7 +470,7 @@ def render_pf_module(load_fn, save_fn, current_user, user_display_name, current_
         with dl1:
             txt_bytes = _build_ecr_txt_bytes(ecr_df)
             st.download_button(
-                label=f"📥 Download EPFO ECR Text File ({period_label} • .txt)",
+                label=f"📥 Download EPFO ECR Text File ({period_label} • {len(ecr_df)} Rows • .txt)",
                 data=txt_bytes,
                 file_name=f"ECR_{period_label}.txt",
                 mime="text/plain",
